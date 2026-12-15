@@ -1,0 +1,43 @@
+# Paths are relative to this file. Supply real databases, templates and secret.
+policy_file = "policy.lua"
+challenge_template = "challenge.html"
+denied_template = "denied.html"
+country_database = "GeoLite2-Country.mmdb"
+asn_database = "GeoLite2-ASN.mmdb"
+secret_file = "secret.key"
+captcha_pool_size = 32
+captcha_workers = 2
+captcha_labels = ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M"]
+altcha_cost = 1000
+altcha_key_prefix = "0"
+challenge_ttl_seconds = 300
+session_ttl_seconds = 3600
+lua_memory_bytes = 2097152
+lua_instruction_limit = 50000
+api_prefixes = ["/api"]
+
+[crawlers]
+workers = 2
+queue_capacity = 512
+cache_capacity = 8192
+result_ttl_seconds = 3600
+retry_seconds = 30
+dns_timeout_ms = 3000
+
+[[crawlers.rules]]
+name = "google"
+user_agent_token = "Googlebot"
+dns_suffixes = ["googlebot.com", "google.com", "googleusercontent.com"]
+networks = []
+
+[[crawlers.rules]]
+name = "bing"
+user_agent_token = "bingbot"
+dns_suffixes = ["search.msn.com"]
+networks = []
+
+[[crawlers.rules]]
+name = "yandex"
+user_agent_token = "YandexBot"
+dns_suffixes = ["yandex.ru", "yandex.net", "yandex.com"]
+networks = []

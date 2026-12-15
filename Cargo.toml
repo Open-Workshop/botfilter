@@ -1,0 +1,42 @@
+[package]
+name = "botfilter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MPL-2.0"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+nginx-module = ["dep:ngx"]
+nginx-vendored = ["nginx-module", "ngx/vendored"]
+
+[dependencies]
+altcha = "1.1.0"
+anyhow = "1"
+base64 = "0.22"
+caprs = { version = "0.1.1", features = ["serde"] }
+chacha20poly1305 = "0.10"
+crossbeam-channel = "0.5"
+hickory-resolver = "0.24.4"
+ipnet = { version = "2.11", features = ["serde"] }
+lru = "0.12"
+maxminddb = "0.34"
+mlua = { version = "0.12.3", features = ["luajit", "vendored"] }
+ngx = { version = "0.5.1", optional = true }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

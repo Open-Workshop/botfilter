@@ -1,0 +1,13 @@
+-- Unknown data is not evidence of automation. The numerical policy is an
+-- example and should be tuned against real traffic before enforcement.
+local monitored_asns = { [64500] = true }
+local monitored_countries = { ["ZZ"] = true }
+
+return function(request)
+    local score = 0
+    if request.client_hint == "mismatch" then score = score + 2 end
+    if request.asn and monitored_asns[request.asn] then score = score + 1 end
+    if request.country and monitored_countries[request.country] then score = score + 1 end
+    if score >= 2 then return { action = "challenge", reason = "risk_score" } end
+    return { action = "allow", reason = "risk_score" }
+end
