@@ -16,7 +16,11 @@ use std::{
 
 use anyhow::{Context, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::{
+    TokioAsyncResolver,
+    error::{ResolveError, ResolveErrorKind},
+    proto::op::ResponseCode,
+};
 use ipnet::IpNet;
 use lru::LruCache;
 use serde::Deserialize;
@@ -256,6 +260,7 @@ async fn verify_dns(
 ) -> CrawlerStatus {
     let ptr = match resolver.reverse_lookup(ip).await {
         Ok(ptr) => ptr,
+        Err(err) if definitive_negative(&err) => return CrawlerStatus::Impersonated,
         Err(_) => return CrawlerStatus::Pending,
     };
     let mut matched = false;
@@ -271,6 +276,7 @@ async fn verify_dns(
                 return CrawlerStatus::Verified;
             }
             Ok(_) => {}
+            Err(err) if definitive_negative(&err) => {}
             Err(_) => uncertain = true,
         }
     }
@@ -281,6 +287,17 @@ async fn verify_dns(
     } else {
         CrawlerStatus::Pending
     }
+}
+
+fn definitive_negative(err: &ResolveError) -> bool {
+    matches!(
+        err.kind(),
+        ResolveErrorKind::NoRecordsFound {
+            trusted: true,
+            response_code: ResponseCode::NXDomain | ResponseCode::NoError,
+            ..
+        }
+    )
 }
 
 fn domain_matches(host: &str, suffix: &str) -> bool {
@@ -304,6 +321,31 @@ mod tests {
             "googlebot.com.evil.example.",
             "googlebot.com"
         ));
+    }
+
+    #[test]
+    fn only_a_trusted_negative_dns_answer_is_conclusive() {
+        use hickory_resolver::proto::{
+            op::{Query, ResponseCode},
+            rr::{Name, RecordType},
+        };
+        let negative = |trusted| {
+            ResolveError::from(ResolveErrorKind::NoRecordsFound {
+                query: Box::new(Query::query(
+                    Name::from_ascii("1.2.0.192.in-addr.arpa.").unwrap(),
+                    RecordType::PTR,
+                )),
+                soa: None,
+                negative_ttl: None,
+                response_code: ResponseCode::NXDomain,
+                trusted,
+            })
+        };
+        assert!(definitive_negative(&negative(true)));
+        assert!(!definitive_negative(&negative(false)));
+        assert!(!definitive_negative(&ResolveError::from(
+            ResolveErrorKind::Timeout
+        )));
     }
 
     #[test]

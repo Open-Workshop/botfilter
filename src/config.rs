@@ -14,6 +14,7 @@ pub struct Config {
     pub policy_file: PathBuf,
     pub challenge_template: PathBuf,
     pub denied_template: PathBuf,
+    pub browser_script: PathBuf,
     pub country_database: PathBuf,
     pub asn_database: PathBuf,
     pub secret_file: PathBuf,
@@ -27,6 +28,7 @@ pub struct Config {
     pub lua_memory_bytes: usize,
     pub lua_instruction_limit: u32,
     pub api_prefixes: Vec<String>,
+    pub public_paths: Vec<String>,
     pub crawlers: CrawlerConfig,
 }
 
@@ -39,6 +41,7 @@ impl Config {
             &mut config.policy_file,
             &mut config.challenge_template,
             &mut config.denied_template,
+            &mut config.browser_script,
             &mut config.country_database,
             &mut config.asn_database,
             &mut config.secret_file,
@@ -95,6 +98,12 @@ impl Config {
                     .iter()
                     .all(|p| p.starts_with('/') && !p.contains('?') && !p.contains('#')),
             "api_prefixes must contain absolute URL paths"
+        );
+        ensure!(
+            self.public_paths
+                .iter()
+                .all(|p| p.starts_with('/') && !p.contains('?') && !p.contains('#')),
+            "public_paths must contain absolute URL paths"
         );
         self.crawlers.validate()?;
         Ok(())

@@ -1,0 +1,15 @@
+{
+  "name": "botfilter-browser",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild challenge.js --bundle --format=iife --minify --outfile=../assets/challenge.js --legal-comments=linked"
+  },
+  "dependencies": {
+    "altcha-lib": "2.10.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1"
+  }
+}

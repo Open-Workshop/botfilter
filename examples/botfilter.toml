@@ -1,7 +1,8 @@
 # Paths are relative to this file. Supply real databases, templates and secret.
 policy_file = "policy.lua"
-challenge_template = "challenge.html"
-denied_template = "denied.html"
+challenge_template = "../templates/challenge.html"
+denied_template = "../templates/denied.html"
+browser_script = "../assets/challenge.js"
 country_database = "GeoLite2-Country.mmdb"
 asn_database = "GeoLite2-ASN.mmdb"
 secret_file = "secret.key"
@@ -15,6 +16,7 @@ session_ttl_seconds = 3600
 lua_memory_bytes = 2097152
 lua_instruction_limit = 50000
 api_prefixes = ["/api"]
+public_paths = ["/apis"]
 
 [crawlers]
 workers = 2
