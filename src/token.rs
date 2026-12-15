@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 const CHALLENGE_AAD: &[u8] = b"botfilter/challenge/v1";
-const SESSION_AAD: &[u8] = b"botfilter/session/v1";
+const SESSION_AAD: &[u8] = b"botfilter/session/v2";
+const REDIRECT_AAD: &[u8] = b"botfilter/redirect/v1";
 const MAX_TOKEN_LEN: usize = 16_384;
 
 #[derive(Serialize, Deserialize)]
@@ -29,9 +30,10 @@ struct Ticket {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Session {
+struct RedirectTicket {
     issued: u64,
     user_agent: [u8; 32],
+    destination: String,
 }
 
 #[derive(Clone)]
@@ -42,6 +44,7 @@ pub struct Tokens {
     session_ttl: u64,
     altcha_cost: u32,
     altcha_key_prefix: String,
+    challenge_instance: [u8; 32],
 }
 
 impl Tokens {
@@ -51,6 +54,7 @@ impl Tokens {
         session_ttl: u64,
         altcha_cost: u32,
         altcha_key_prefix: String,
+        challenge_instance: [u8; 32],
     ) -> anyhow::Result<Self> {
         ensure!(
             (1..=3600).contains(&challenge_ttl) && (1..=3600).contains(&session_ttl),
@@ -77,6 +81,7 @@ impl Tokens {
             session_ttl,
             altcha_cost,
             altcha_key_prefix,
+            challenge_instance,
         })
     }
 
@@ -106,7 +111,11 @@ impl Tokens {
             answer,
             altcha: altcha.clone(),
         };
-        Ok((self.seal(&ticket, CHALLENGE_AAD)?, altcha))
+        let aad = [CHALLENGE_AAD, self.challenge_instance.as_slice()].concat();
+        let sealed = self.seal(&ticket, &aad)?;
+        let mut bytes = self.challenge_instance.to_vec();
+        bytes.extend(URL_SAFE_NO_PAD.decode(sealed)?);
+        Ok((URL_SAFE_NO_PAD.encode(bytes), altcha))
     }
 
     /// Verifies both components before returning a browser-session token.
@@ -118,7 +127,15 @@ impl Tokens {
         solution: &Solution,
         now: u64,
     ) -> anyhow::Result<String> {
-        let ticket: Ticket = self.open(token, CHALLENGE_AAD)?;
+        ensure!(token.len() <= MAX_TOKEN_LEN, "token too large");
+        let bytes = URL_SAFE_NO_PAD.decode(token)?;
+        ensure!(bytes.len() >= 32 + 24 + 16, "short challenge token");
+        ensure!(
+            bool::from(self.challenge_instance.ct_eq(&bytes[..32])),
+            "challenge instance mismatch"
+        );
+        let aad = [CHALLENGE_AAD, self.challenge_instance.as_slice()].concat();
+        let ticket: Ticket = self.open(&URL_SAFE_NO_PAD.encode(&bytes[32..]), &aad)?;
         check_time(ticket.issued, now, self.challenge_ttl)?;
         ensure!(
             bool::from(ticket.user_agent.ct_eq(&hash_ua(user_agent))),
@@ -134,32 +151,101 @@ impl Tokens {
             .verified,
             "invalid ALTCHA solution"
         );
-        self.seal(
-            &Session {
-                issued: now,
-                user_agent: hash_ua(user_agent),
-            },
-            SESSION_AAD,
-        )
+        self.issue_session(user_agent, now)
     }
 
     pub fn valid_session(&self, token: &str, user_agent: &str, now: u64) -> bool {
-        self.open::<Session>(token, SESSION_AAD)
-            .is_ok_and(|session| {
-                check_time(session.issued, now, self.session_ttl).is_ok()
-                    && bool::from(session.user_agent.ct_eq(&hash_ua(user_agent)))
-            })
+        self.session_bounds(token, user_agent, now).is_some()
+    }
+
+    pub fn session_bounds(&self, token: &str, user_agent: &str, now: u64) -> Option<(u64, u64)> {
+        if token.len() != 107 {
+            return None;
+        }
+        let session = self.open_bytes(token, SESSION_AAD).ok()?;
+        if session.len() != 40 {
+            return None;
+        }
+        let issued = u64::from_be_bytes(session[..8].try_into().ok()?);
+        if check_time(issued, now, self.session_ttl).is_err()
+            || !bool::from(session[8..].ct_eq(&hash_ua(user_agent)))
+        {
+            return None;
+        }
+        Some((issued, issued.checked_add(self.session_ttl)?))
+    }
+
+    pub fn issue_session(&self, user_agent: &str, now: u64) -> anyhow::Result<String> {
+        let mut data = [0u8; 40];
+        data[..8].copy_from_slice(&now.to_be_bytes());
+        data[8..].copy_from_slice(&hash_ua(user_agent));
+        self.seal_bytes(&data, SESSION_AAD)
+    }
+
+    pub fn redirect_ticket(
+        &self,
+        destination: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<String> {
+        ensure!(
+            destination.len() <= 8192,
+            "redirect destination is too long"
+        );
+        self.seal(
+            &RedirectTicket {
+                issued: now,
+                user_agent: hash_ua(user_agent),
+                destination: destination.into(),
+            },
+            REDIRECT_AAD,
+        )
+    }
+
+    pub fn resolve_redirect(
+        &self,
+        token: &str,
+        user_agent: &str,
+        now: u64,
+        allowed_origins: &[String],
+    ) -> anyhow::Result<String> {
+        let ticket: RedirectTicket = self.open(token, REDIRECT_AAD)?;
+        check_time(ticket.issued, now, self.challenge_ttl)?;
+        ensure!(
+            bool::from(ticket.user_agent.ct_eq(&hash_ua(user_agent))),
+            "user agent mismatch"
+        );
+        let target = url::Url::parse(&ticket.destination)?;
+        ensure!(
+            target.scheme() == "https"
+                && target.username().is_empty()
+                && target.password().is_none()
+                && target.fragment().is_none(),
+            "invalid redirect destination"
+        );
+        ensure!(
+            allowed_origins
+                .iter()
+                .filter_map(|origin| crate::config::parse_origin(origin).ok())
+                .any(|origin| origin.origin() == target.origin()),
+            "redirect origin is not allowed"
+        );
+        Ok(target.to_string())
     }
 
     fn seal<T: Serialize>(&self, data: &T, aad: &[u8]) -> anyhow::Result<String> {
         let plain = serde_json::to_vec(data)?;
+        self.seal_bytes(&plain, aad)
+    }
+
+    fn seal_bytes(&self, plain: &[u8], aad: &[u8]) -> anyhow::Result<String> {
         let mut nonce = [0u8; 24];
         OsRng
             .try_fill_bytes(&mut nonce)
             .context("secure random source unavailable")?;
         let encrypted = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad })
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
             .map_err(|_| anyhow::anyhow!("token encryption failed"))?;
         let mut bytes = nonce.to_vec();
         bytes.extend(encrypted);
@@ -167,6 +253,10 @@ impl Tokens {
     }
 
     fn open<T: DeserializeOwned>(&self, encoded: &str, aad: &[u8]) -> anyhow::Result<T> {
+        Ok(serde_json::from_slice(&self.open_bytes(encoded, aad)?)?)
+    }
+
+    fn open_bytes(&self, encoded: &str, aad: &[u8]) -> anyhow::Result<Vec<u8>> {
         ensure!(encoded.len() <= MAX_TOKEN_LEN, "token too large");
         let bytes = URL_SAFE_NO_PAD.decode(encoded)?;
         ensure!(bytes.len() >= 24 + 16, "short token");
@@ -180,7 +270,7 @@ impl Tokens {
                 },
             )
             .map_err(|_| anyhow::anyhow!("invalid token"))?;
-        Ok(serde_json::from_slice(&plain)?)
+        Ok(plain)
     }
 }
 
@@ -217,7 +307,7 @@ mod tests {
             .iter()
             .map(|target| target.bounds().origin)
             .collect();
-        let tokens = Tokens::new(&[5; 32], 60, 300, 1, "0".into()).unwrap();
+        let tokens = Tokens::new(&[5; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -239,16 +329,71 @@ mod tests {
         let session = tokens
             .verify(&ticket, "browser", &points, &solution, now)
             .unwrap();
+        assert_eq!(session.len(), 107);
         assert!(tokens.valid_session(&session, "browser", now + 299));
         assert!(!tokens.valid_session(&session, "browser", now + 300));
         assert!(!tokens.valid_session(&session, "other", now));
         assert!(!tokens.valid_session(&ticket, "browser", now));
+        let restarted = Tokens::new(&[5; 32], 60, 300, 1, "0".into(), [2; 32]).unwrap();
+        assert!(restarted.valid_session(&session, "browser", now));
+        assert!(
+            restarted
+                .verify(&ticket, "browser", &points, &solution, now)
+                .is_err()
+        );
         let mut damaged = session.into_bytes();
         damaged[10] = if damaged[10] == b'A' { b'B' } else { b'A' };
         assert!(!tokens.valid_session(std::str::from_utf8(&damaged).unwrap(), "browser", now));
         assert!(
             tokens
                 .verify(&ticket, "browser", &points, &solution, now + 60)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redirect_is_bound_to_agent_expiry_and_allowed_origin() {
+        let tokens = Tokens::new(&[8; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
+        let ticket = tokens
+            .redirect_ticket("https://storage.example.test/file?a=1", "browser", 100)
+            .unwrap();
+        let allowed = vec!["https://storage.example.test".into()];
+        assert_eq!(
+            tokens
+                .resolve_redirect(&ticket, "browser", 101, &allowed)
+                .unwrap(),
+            "https://storage.example.test/file?a=1"
+        );
+        assert!(
+            tokens
+                .resolve_redirect(&ticket, "other", 101, &allowed)
+                .is_err()
+        );
+        assert!(
+            tokens
+                .resolve_redirect(&ticket, "browser", 160, &allowed)
+                .is_err()
+        );
+        assert!(
+            tokens
+                .resolve_redirect(
+                    &ticket,
+                    "browser",
+                    101,
+                    &["https://evil.example.test".into()]
+                )
+                .is_err()
+        );
+        let bad = tokens
+            .redirect_ticket(
+                "https://storage.example.test@evil.example.test/file",
+                "browser",
+                100,
+            )
+            .unwrap();
+        assert!(
+            tokens
+                .resolve_redirect(&bad, "browser", 101, &allowed)
                 .is_err()
         );
     }

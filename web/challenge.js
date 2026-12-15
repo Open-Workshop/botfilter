@@ -10,9 +10,25 @@ const reset = document.getElementById('reset');
 const choices = [];
 let ticket;
 let solution;
+let returnTo;
 
 function show(message) { status.textContent = message; }
 function update() { button.disabled = !ticket || !solution || choices.length === 0; }
+
+async function getChallenge(url) {
+  let retries;
+  for (;;) {
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    if (response.status !== 503) return response;
+    const policy = await response.json();
+    if (!Number.isInteger(policy.retry_attempts) || policy.retry_attempts < 0 || policy.retry_attempts > 10 ||
+        !Number.isInteger(policy.retry_ms) || policy.retry_ms < 100 || policy.retry_ms > 5000) throw new Error('Проверка временно недоступна.');
+    if (retries === undefined) retries = policy.retry_attempts;
+    if (retries-- <= 0) throw new Error('Проверка временно недоступна. Попробуйте позже.');
+    show('Готовим задание…');
+    await new Promise(resolve => setTimeout(resolve, policy.retry_ms));
+  }
+}
 
 image.addEventListener('click', event => {
   const box = image.getBoundingClientRect();
@@ -45,16 +61,27 @@ button.addEventListener('click', async () => {
           languages: navigator.languages?.length || 0 } }),
     });
     if (!response.ok) throw new Error('Проверка не прошла. Обновите страницу и попробуйте ещё раз.');
-    window.location.reload();
+    if (returnTo) window.location.replace(returnTo);
+    else window.location.reload();
   } catch (error) { show(error.message || 'Не удалось выполнить проверку.'); update(); }
 });
 
 async function prepare() {
   try {
-    const response = await fetch(new URL('challenge', endpoint), { credentials: 'same-origin', cache: 'no-store' });
+    const challengeUrl = new URL('challenge', endpoint);
+    if (window.location.pathname === new URL('page', endpoint).pathname) {
+      const returnToken = new URLSearchParams(window.location.search).get('return_token');
+      if (returnToken) challengeUrl.searchParams.set('return_token', returnToken);
+    }
+    const response = await getChallenge(challengeUrl);
     if (!response.ok) throw new Error('Не удалось получить задание. Обновите страницу.');
     const challenge = await response.json();
     ticket = challenge.ticket;
+    if (challenge.return_to) {
+      const destination = new URL(challenge.return_to);
+      if (destination.protocol !== 'https:') throw new Error('Недопустимый адрес возврата.');
+      returnTo = destination.href;
+    }
     image.src = challenge.image_data_url;
     prompt.src = challenge.prompt_data_url;
     show('Нажмите на символы в том порядке, в котором они показаны сверху.');

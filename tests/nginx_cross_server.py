@@ -1,0 +1,139 @@
+"""Exercise issuer/validator cookies and redirects on two local HTTPS servers."""
+import json
+import os
+import pathlib
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+root = pathlib.Path(__file__).resolve().parents[1]
+nginx = pathlib.Path(os.environ["BOTFILTER_NGINX"]).resolve()
+module = pathlib.Path(os.environ["BOTFILTER_MODULE"]).resolve()
+helper = pathlib.Path(os.environ["BOTFILTER_TEST_HELPER"]).resolve()
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs): return None
+
+opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+ua = "Firefox/140.0"
+
+def open_url(url, **kwargs):
+    headers = kwargs.pop("headers", {})
+    headers["User-Agent"] = ua
+    headers.setdefault("Accept-Language", "ru-RU")
+    headers.setdefault("Sec-Fetch-Mode", "navigate")
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname in ("issuer.bf.test", "storage.bf.test"):
+        headers["Host"] = parts.netloc
+        url = urllib.parse.urlunsplit((parts.scheme, f"localhost:{parts.port}", parts.path, parts.query, parts.fragment))
+    return opener.open(urllib.request.Request(url, headers=headers, **kwargs), timeout=5)
+
+with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
+    temp = pathlib.Path(temp)
+    (temp / "secret").write_bytes(os.urandom(32))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", str(temp / "key.pem"), "-out", str(temp / "cert.pem")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    ports = []
+    sockets = []
+    for _ in range(2):
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); ports.append(sock.getsockname()[1]); sockets.append(sock)
+    for sock in sockets: sock.close()
+    issuer = f"https://issuer.bf.test:{ports[0]}"
+    storage = f"https://storage.bf.test:{ports[1]}"
+    wsl_address = subprocess.check_output(["hostname", "-I"], text=True).split()[0] if os.environ.get("BOTFILTER_BROWSER_TEST") == "1" else None
+    processes = []
+    try:
+        for index, (mode, public) in enumerate((("issuer", issuer), ("validator", storage))):
+            work = temp / mode; work.mkdir(); (work / "logs").mkdir(); (work / "mod").mkdir(); (work / "mod/1").write_text("ok")
+            source = (root / "examples/botfilter.toml").read_text()
+            source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
+            for old, new in {
+                "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html",
+                "../templates/denied.html": root / "templates/denied.html", "../assets/challenge.js": root / "assets/challenge.js",
+                "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb", "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb", "secret.key": temp / "secret",
+            }.items(): source = source.replace(f'"{old}"', json.dumps(str(new)))
+            for old, new in {
+                'node_mode = "standalone"': f'node_mode = "{mode}"', 'public_origin = ""': f'public_origin = "{public}"',
+                'issuer_origin = ""': f'issuer_origin = "{issuer}"', 'issuer_route_prefix = ""': 'issuer_route_prefix = "/__botfilter"',
+                'allowed_return_origins = []': f'allowed_return_origins = ["{storage}"]' if mode == "issuer" else 'allowed_return_origins = []',
+                'cookie_domain = ""': 'cookie_domain = "bf.test"',
+            }.items(): source = source.replace(old, new)
+            (work / "botfilter.toml").write_text(source)
+            pool_directive = "thread_pool botfilter threads=2 max_queue=32;" if mode == "issuer" else ""
+            browser_listen = f"listen {wsl_address}:{ports[index]} ssl;" if wsl_address else ""
+            config = f'''
+load_module "{module}";
+daemon off; master_process on; worker_processes 2;
+error_log stderr notice; pid "{work}/nginx.pid";
+{pool_directive}
+events {{ worker_connections 128; }}
+http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
+  server {{ listen 127.0.0.1:{ports[index]} ssl; {browser_listen} ssl_certificate "{temp}/cert.pem"; ssl_certificate_key "{temp}/key.pem"; root "{work}"; }}
+}}
+'''
+            (work / "nginx.conf").write_text(config)
+            processes.append(subprocess.Popen([str(nginx), "-p", str(work), "-c", str(work / "nginx.conf")], stderr=subprocess.PIPE))
+        for process, url in zip(processes, (issuer, storage)):
+            for _ in range(100):
+                try:
+                    with open_url(url + "/mod/1") as response: assert response.read() == b"ok"
+                    break
+                except (OSError, urllib.error.URLError):
+                    if process.poll() is not None: raise RuntimeError(process.stderr.read().decode())
+                    time.sleep(0.05)
+            else: raise RuntimeError("nginx did not start")
+        with open_url(issuer + "/mod/1") as response:
+            warm_cookie = response.headers["Set-Cookie"]
+            assert "Domain=bf.test" in warm_cookie
+        suspicious = {"Sec-CH-UA": '"Chromium";v="140"'}
+        with open_url(storage + "/mod/1", headers={**suspicious, "Cookie": warm_cookie.split(';', 1)[0]}) as response:
+            assert response.read() == b"ok"
+        try:
+            open_url(storage + "/mod/1?download=1", headers=suspicious)
+            raise AssertionError("validator did not redirect to issuer")
+        except urllib.error.HTTPError as error:
+            assert error.code == 302
+            location = error.headers["Location"]
+        assert location.startswith(issuer + "/__botfilter/page?")
+        with open_url(location) as response: assert "Проверим, что вы человек" in response.read().decode()
+        token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
+        challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
+        for _ in range(100):
+            try:
+                with open_url(challenge_url) as response: challenge = json.load(response)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code != 503: raise
+                time.sleep(0.05)
+        else: raise RuntimeError("CAPTCHA pool did not fill")
+        assert challenge["return_to"] == storage + "/mod/1?download=1"
+        points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
+        solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
+        payload = json.dumps({"ticket": challenge["ticket"], "points": points, "solution": solution, "browser_signals": {"webdriver": False, "languages": 2}}).encode()
+        with open_url(issuer + "/__botfilter/verify", data=payload, headers={"Content-Type": "application/json"}) as response:
+            assert json.load(response)["ok"]
+            cookie = response.headers["Set-Cookie"]
+            assert "Domain=bf.test" in cookie and "Max-Age" not in cookie
+        with open_url(storage + "/mod/1?download=1", headers={**suspicious, "Cookie": cookie.split(';', 1)[0]}) as response:
+            assert response.read() == b"ok"
+        try:
+            open_url(issuer + "/__botfilter/page?return_token=" + token + "A")
+            raise AssertionError("modified redirect token was accepted")
+        except urllib.error.HTTPError as error: assert error.code == 403
+        if os.environ.get("BOTFILTER_BROWSER_TEST") == "1":
+            script = subprocess.check_output(["wslpath", "-w", str(root / "web/test_browser.mjs")], text=True).strip()
+            subprocess.run([os.environ.get("BOTFILTER_WINDOWS_NODE", "/mnt/c/Program Files/nodejs/node.exe"), script, issuer, storage, str(helper), str(temp / "secret"), os.environ.get("BOTFILTER_BROWSER_EXE", ""), wsl_address], check=True, timeout=60)
+        print("Two NGINX servers share sessions and validate storage return destinations")
+    finally:
+        for process in processes: process.terminate()
+        for process in processes:
+            try: process.wait(timeout=5)
+            except subprocess.TimeoutExpired: process.kill(); process.wait(); raise RuntimeError("nginx did not shut down")
+        if sys.exc_info()[0]:
+            for process in processes: print(process.stderr.read().decode(), file=sys.stderr)

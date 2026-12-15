@@ -10,6 +10,7 @@
     "altcha-lib": "2.10.0"
   },
   "devDependencies": {
-    "esbuild": "0.28.1"
+    "esbuild": "0.28.1",
+    "playwright-core": "1.66.0"
   }
 }

@@ -15,12 +15,13 @@ fn main() {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
     let ticket = URL_SAFE_NO_PAD.decode(input.trim()).unwrap();
+    let aad = [b"botfilter/challenge/v1".as_slice(), &ticket[..32]].concat();
     let plain = cipher
         .decrypt(
-            XNonce::from_slice(&ticket[..24]),
+            XNonce::from_slice(&ticket[32..56]),
             Payload {
-                msg: &ticket[24..],
-                aad: b"botfilter/challenge/v1",
+                msg: &ticket[56..],
+                aad: &aad,
             },
         )
         .unwrap();

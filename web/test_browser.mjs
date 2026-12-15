@@ -1,0 +1,55 @@
+// Optional Windows Chromium test against two local WSL NGINX instances.
+import { chromium } from 'playwright-core';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const [issuer, storage, helper, secret, configuredBrowser, hostAddress] = process.argv.slice(2);
+const browserHome = join(process.env.LOCALAPPDATA, 'ms-playwright');
+const available = readdirSync(browserHome).filter(name => /^chromium-\d+$/.test(name)).sort().reverse();
+const executablePath = configuredBrowser || available.map(name => join(browserHome, name, 'chrome-win64', 'chrome.exe')).find(existsSync);
+if (!executablePath) throw new Error('No local Chromium executable found');
+const browser = await chromium.launch({ executablePath, headless: true,
+  args: [`--host-resolver-rules=MAP *.bf.test ${hostAddress}`, '--no-proxy-server'] });
+try {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true,
+    userAgent: 'Firefox/140.0', extraHTTPHeaders: { 'Sec-CH-UA': '"Chromium";v="140"' } });
+  const page = await context.newPage();
+  let challengeRequests = 0;
+  await page.route('**/__botfilter/challenge?*', async route => {
+    challengeRequests++;
+    if (challengeRequests === 1) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ retry_attempts: 2, retry_ms: 100 }) });
+    else await route.continue();
+  });
+  const payload = page.waitForResponse(response => response.url().startsWith(issuer + '/__botfilter/challenge?') && response.status() === 200);
+  payload.catch(() => {}); // Preserve the original navigation error if startup fails.
+  await page.goto(storage + '/mod/1?download=1', { waitUntil: 'domcontentloaded' });
+  const challenge = await (await payload).json();
+  if (challengeRequests < 2) throw new Error('CAPTCHA pool retry was not exercised');
+  if (challenge.return_to !== storage + '/mod/1?download=1') throw new Error('Unexpected return URL');
+  const answer = spawnSync('wsl.exe', ['-d', 'Ubuntu', '--', helper, secret], { input: challenge.ticket, encoding: 'utf8' });
+  if (answer.status !== 0) throw new Error('Test helper failed: ' + answer.stderr);
+  const points = JSON.parse(answer.stdout);
+  const image = page.locator('#captcha-image');
+  await image.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('#captcha-image').naturalWidth > 0);
+  const box = await image.boundingBox();
+  const size = await image.evaluate(el => ({ width: el.naturalWidth, height: el.naturalHeight }));
+  for (const point of points) await page.mouse.click(box.x + (point.x + 1) * box.width / size.width, box.y + (point.y + 1) * box.height / size.height);
+  await page.waitForFunction(() => !document.querySelector('#submit').disabled, null, { timeout: 30000 });
+  await Promise.all([page.waitForURL(storage + '/mod/1?download=1'), page.locator('#submit').click()]);
+  if ((await page.locator('body').innerText()).trim() !== 'ok') throw new Error('Storage content was not displayed');
+  const cookies = await context.cookies();
+  if (!cookies.some(cookie => cookie.name === 'botfilter' && cookie.secure && cookie.httpOnly)) throw new Error('Expected session cookie was not set');
+  console.log('Chromium completed the cross-server validation and loaded the file');
+  await context.close();
+  const normal = await browser.newContext({ ignoreHTTPSErrors: true });
+  const normalPage = await normal.newPage();
+  await normalPage.goto(issuer + '/mod/1');
+  if ((await normalPage.locator('body').innerText()).trim() !== 'ok') throw new Error('Normal browser was challenged');
+  if (!(await normal.cookies()).some(cookie => cookie.name === 'botfilter' && cookie.domain.endsWith('bf.test'))) throw new Error('Shared cookie was not issued to a normal browser');
+  await normalPage.goto(storage + '/mod/1?download=1');
+  if ((await normalPage.locator('body').innerText()).trim() !== 'ok') throw new Error('Normal browser could not load storage content');
+  console.log('A normal browser received a shared session without a challenge');
+  await normal.close();
+} finally { await browser.close(); }

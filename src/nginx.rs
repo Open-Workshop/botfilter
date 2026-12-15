@@ -26,7 +26,7 @@ use ngx::{
 use serde::Deserialize;
 
 use crate::{
-    config::Config,
+    config::{Config, NodeMode},
     policy::Action,
     replay,
     runtime::{Incoming, Runtime},
@@ -75,10 +75,12 @@ impl HttpModule for Module {
         let Ok(config) = Config::load(path) else {
             return Status::NGX_ERROR.into();
         };
-        let Some(zone) = (unsafe { replay::configure(cf, &config) }) else {
-            return Status::NGX_ERROR.into();
-        };
-        main.replay_zone = zone;
+        if config.node_mode != NodeMode::Validator {
+            let Some(zone) = (unsafe { replay::configure(cf, &config) }) else {
+                return Status::NGX_ERROR.into();
+            };
+            main.replay_zone = zone;
+        }
         let Some(core) = NgxHttpCoreModule::main_conf_mut(unsafe { &*cf }) else {
             return Status::NGX_ERROR.into();
         };
@@ -140,6 +142,9 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     let Ok(config) = Config::load(path) else {
         return Status::NGX_ERROR.into();
     };
+    if config.node_mode == NodeMode::Validator {
+        return Status::NGX_OK.into();
+    }
     let pool_name = &config.verification_thread_pool;
     let mut name = ngx_str_t {
         len: pool_name.len(),
@@ -188,8 +193,26 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     let Some(path) = main.path.as_ref() else {
         return Status::NGX_ERROR.into();
     };
-    match Runtime::load(path) {
+    let instance = if main.replay_zone.is_null() {
+        [0; 32]
+    } else {
+        let Some(nonce) = (unsafe { replay::instance_nonce(main.replay_zone) }) else {
+            return Status::NGX_ERROR.into();
+        };
+        nonce
+    };
+    match Runtime::load(path, instance) {
         Ok(runtime) => {
+            if runtime.config().node_mode == NodeMode::Validator {
+                WORKER.with(|worker| {
+                    *worker.borrow_mut() = Some(Worker {
+                        runtime,
+                        verification_pool: ptr::null_mut(),
+                        replay_zone: ptr::null_mut(),
+                    })
+                });
+                return Status::NGX_OK.into();
+            }
             let pool_name = &runtime.config().verification_thread_pool;
             let mut name = ngx_str_t {
                 len: pool_name.len(),
@@ -237,19 +260,11 @@ fn handle(request: &mut http::Request) -> Status {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let client_hint = header(request, "sec-ch-ua").map(str::to_owned);
-    let accept = header(request, "accept").map(str::to_owned);
-    let fetch_mode = header(request, "sec-fetch-mode").map(str::to_owned);
-    let fetch_site = header(request, "sec-fetch-site").map(str::to_owned);
     let address = unsafe { NgxStr::from_ngx_str((*request.connection()).addr_text) };
     let Ok(ip) = address.to_str().unwrap_or("").parse::<IpAddr>() else {
         return HTTPStatus::BAD_REQUEST.into();
     };
     let method = unsafe { NgxStr::from_ngx_str(request.as_ref().method_name) }
-        .to_str()
-        .unwrap_or("")
-        .to_owned();
-    let protocol = unsafe { NgxStr::from_ngx_str(request.as_ref().http_protocol) }
         .to_str()
         .unwrap_or("")
         .to_owned();
@@ -262,18 +277,14 @@ fn handle(request: &mut http::Request) -> Status {
             return HTTPStatus::SERVICE_UNAVAILABLE.into();
         };
         let runtime = &worker.runtime;
-        let cookie = header(request, "cookie")
-            .and_then(|value| {
-                value.split(';').find_map(|part| {
-                    let (name, value) = part.trim().split_once('=')?;
-                    (name == runtime.config().cookie_name).then_some(value)
-                })
-            })
-            .map(str::to_owned);
+        let cookie = session_cookie(request, &runtime.config().cookie_name).map(str::to_owned);
         let route = path
             .strip_prefix(&runtime.config().route_prefix)
             .filter(|tail| tail.starts_with('/'))
             .unwrap_or("");
+        if runtime.config().node_mode == NodeMode::Validator && !route.is_empty() {
+            return HTTPStatus::NOT_FOUND.into();
+        }
         match route {
             "/challenge.js" if method == "GET" => {
                 return respond(
@@ -283,13 +294,45 @@ fn handle(request: &mut http::Request) -> Status {
                     &runtime.browser_script,
                 );
             }
+            "/page" if method == "GET" && runtime.config().node_mode == NodeMode::Issuer => {
+                let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
+                    .to_str()
+                    .unwrap_or("");
+                let Ok(Some(token)) = redirect_query(query) else {
+                    return HTTPStatus::BAD_REQUEST.into();
+                };
+                if runtime.resolve_redirect(&token, &user_agent, now).is_err() {
+                    return HTTPStatus::FORBIDDEN.into();
+                }
+                return respond(
+                    request,
+                    HTTPStatus::OK,
+                    "text/html; charset=utf-8",
+                    runtime.challenge_html.as_bytes(),
+                );
+            }
             "/challenge" if method == "GET" => {
-                return match runtime.challenge(&user_agent, now) {
+                let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
+                    .to_str()
+                    .unwrap_or("");
+                let return_to = match redirect_query(query) {
+                    Ok(Some(token)) => match runtime.resolve_redirect(&token, &user_agent, now) {
+                        Ok(destination) => Some(destination),
+                        Err(_) => return HTTPStatus::FORBIDDEN.into(),
+                    },
+                    Ok(None) => None,
+                    Err(_) => return HTTPStatus::BAD_REQUEST.into(),
+                };
+                return match runtime.challenge(&user_agent, now, return_to) {
                     Ok(Some(challenge)) => match serde_json::to_vec(&challenge) {
                         Ok(json) => respond(request, HTTPStatus::OK, "application/json", &json),
                         Err(_) => HTTPStatus::INTERNAL_SERVER_ERROR.into(),
                     },
-                    _ => HTTPStatus::SERVICE_UNAVAILABLE.into(),
+                    Ok(None) => {
+                        let retry = serde_json::json!({"retry_attempts": runtime.config().captcha_retry_attempts, "retry_ms": runtime.config().captcha_retry_ms});
+                        respond(request, HTTPStatus::SERVICE_UNAVAILABLE, "application/json", retry.to_string().as_bytes())
+                    },
+                    Err(_) => HTTPStatus::SERVICE_UNAVAILABLE.into(),
                 };
             }
             "/verify" if method == "POST" => {
@@ -298,22 +341,86 @@ fn handle(request: &mut http::Request) -> Status {
             other if !other.is_empty() => return HTTPStatus::NOT_FOUND.into(),
             _ => {}
         }
-        let incoming = Incoming {
+        let initial = Incoming {
             ip,
             path: &path,
             method: &method,
             user_agent: &user_agent,
-            http_version: &protocol,
-            client_hint: client_hint.as_deref(),
-            accept: accept.as_deref(),
-            fetch_mode: fetch_mode.as_deref(),
-            fetch_site: fetch_site.as_deref(),
+            http_version: "",
+            client_hint: None,
+            accept: None,
+            fetch_mode: None,
+            fetch_site: None,
+            header_names: &[],
+            header_names_truncated: false,
             session: cookie.as_deref(),
             now,
         };
-        match runtime.evaluate(&incoming) {
+        let decision = if let Some(decision) = runtime.precheck(&initial) {
+            Ok(decision)
+        } else {
+            let maximum = runtime.config().max_fingerprint_headers;
+            let mut names: Vec<&str> = request
+                .headers_in_iterator()
+                .filter_map(|(name, _)| name.to_str().ok())
+                .take(maximum + 1)
+                .collect();
+            let header_names_truncated = names.len() > maximum;
+            names.truncate(maximum);
+            let protocol = unsafe { NgxStr::from_ngx_str(request.as_ref().http_protocol) }
+                .to_str()
+                .unwrap_or("");
+            let incoming = Incoming {
+                http_version: protocol,
+                client_hint: header(request, "sec-ch-ua"),
+                accept: header(request, "accept"),
+                fetch_mode: header(request, "sec-fetch-mode"),
+                fetch_site: header(request, "sec-fetch-site"),
+                header_names: &names,
+                header_names_truncated,
+                ..initial
+            };
+            runtime.evaluate_policy(&incoming)
+        };
+        match decision {
             Ok(decision) => match decision.action {
-                Action::Allow => Status::NGX_DECLINED,
+                Action::Allow => {
+                    if decision.policy_evaluated && runtime.config().node_mode != NodeMode::Validator {
+                        let Ok(session) = runtime.session_for_allowed_request(&user_agent, now)
+                        else {
+                            return Status::NGX_ERROR;
+                        };
+                        if !set_session_cookie(
+                            request,
+                            &runtime.config().cookie_name,
+                            &runtime.config().cookie_domain,
+                            &session,
+                        ) {
+                            return Status::NGX_ERROR;
+                        }
+                    }
+                    Status::NGX_DECLINED
+                }
+                Action::Challenge
+                    if runtime.config().node_mode == NodeMode::Validator
+                        && (method == "GET" || method == "HEAD") =>
+                {
+                    let original_uri = request.unparsed_uri().to_str().unwrap_or("");
+                    let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now)
+                    else {
+                        return HTTPStatus::BAD_REQUEST.into();
+                    };
+                    if request.add_header_out("Location", &location).is_none() {
+                        return Status::NGX_ERROR;
+                    }
+                    respond(request, HTTPStatus(302), "text/plain", b"Redirecting")
+                }
+                Action::Challenge if runtime.config().node_mode == NodeMode::Validator => respond(
+                    request,
+                    HTTPStatus::FORBIDDEN,
+                    "text/html; charset=utf-8",
+                    runtime.denied_html.as_bytes(),
+                ),
                 Action::Challenge => respond(
                     request,
                     HTTPStatus::FORBIDDEN,
@@ -355,6 +462,7 @@ struct VerifyJob {
     body: VerifyBody,
     user_agent: String,
     cookie_name: String,
+    cookie_domain: String,
     result: Option<String>,
 }
 
@@ -447,6 +555,7 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
             body,
             user_agent,
             cookie_name: worker.runtime.config().cookie_name.clone(),
+            cookie_domain: worker.runtime.config().cookie_domain.clone(),
             result: None,
         });
         let task = unsafe { ngx_thread_task_alloc((*raw).pool, 0) };
@@ -570,11 +679,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
                 return;
             }
         }
-        let cookie = format!(
-            "{}={}; Path=/; Secure; HttpOnly; SameSite=Lax",
-            job.cookie_name, session
-        );
-        if request.add_header_out("Set-Cookie", &cookie).is_none() {
+        if !set_session_cookie(request, &job.cookie_name, &job.cookie_domain, session) {
             unsafe {
                 ngx_http_finalize_request(raw, Status::NGX_ERROR.into());
             }
@@ -596,6 +701,41 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
     }
 }
 
+fn redirect_query(query: &str) -> Result<Option<String>, ()> {
+    if query.len() > 16384 {
+        return Err(());
+    }
+    let mut result = None;
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if name == "return_token" {
+            if result.is_some() || value.is_empty() || value.len() > 16384 {
+                return Err(());
+            }
+            result = Some(value.into_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn set_session_cookie(
+    request: &mut http::Request,
+    name: &str,
+    domain: &str,
+    session: &str,
+) -> bool {
+    let domain = if domain.is_empty() {
+        String::new()
+    } else {
+        format!("; Domain={domain}")
+    };
+    request
+        .add_header_out(
+            "Set-Cookie",
+            &format!("{name}={session}; Path=/; Secure; HttpOnly; SameSite=Lax{domain}"),
+        )
+        .is_some()
+}
+
 fn header<'a>(request: &'a http::Request, name: &str) -> Option<&'a str> {
     request.headers_in_iterator().find_map(|(key, value)| {
         if key.to_str().ok()?.eq_ignore_ascii_case(name) {
@@ -604,6 +744,27 @@ fn header<'a>(request: &'a http::Request, name: &str) -> Option<&'a str> {
             None
         }
     })
+}
+
+fn session_cookie<'a>(request: &'a http::Request, expected: &str) -> Option<&'a str> {
+    let mut found = None;
+    for (name, value) in request.headers_in_iterator() {
+        if !name.to_str().ok()?.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in value.to_str().ok()?.split(';') {
+            let Some((name, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if name == expected {
+                if found.is_some_and(|prior| prior != value) {
+                    return None;
+                }
+                found = Some(value);
+            }
+        }
+    }
+    found
 }
 
 fn respond(

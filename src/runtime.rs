@@ -1,14 +1,16 @@
 //! Preloaded worker state. Construct after the NGINX worker has forked.
 
-use std::{fs, net::IpAddr, path::Path, sync::Arc};
+use std::{cell::RefCell, fs, net::IpAddr, num::NonZeroUsize, path::Path, sync::Arc};
 
 use anyhow::{Context, ensure};
 use caprs::Point;
+use lru::LruCache;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     captcha::CaptchaPool,
-    config::Config,
+    config::{Config, NodeMode, parse_origin},
     crawler::CrawlerVerifier,
     fingerprint,
     geo::GeoDb,
@@ -26,6 +28,8 @@ pub struct Incoming<'a> {
     pub accept: Option<&'a str>,
     pub fetch_mode: Option<&'a str>,
     pub fetch_site: Option<&'a str>,
+    pub header_names: &'a [&'a str],
+    pub header_names_truncated: bool,
     pub session: Option<&'a str>,
     pub now: u64,
 }
@@ -36,6 +40,8 @@ pub struct ChallengeResponse {
     pub altcha: altcha::Challenge,
     pub image_data_url: String,
     pub prompt_data_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<String>,
 }
 
 pub struct Runtime {
@@ -46,8 +52,9 @@ pub struct Runtime {
     policy: Policy,
     geo: GeoDb,
     crawlers: CrawlerVerifier,
-    captchas: CaptchaPool,
+    captchas: Option<CaptchaPool>,
     tokens: Arc<Tokens>,
+    session_cache: RefCell<LruCache<[u8; 32], (u64, u64)>>,
 }
 
 impl Runtime {
@@ -86,7 +93,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    pub fn load(path: &Path, challenge_instance: [u8; 32]) -> anyhow::Result<Self> {
         let config = Config::load(path)?;
         let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
         let challenge_html =
@@ -113,6 +120,7 @@ impl Runtime {
             config.session_ttl_seconds,
             config.altcha_cost,
             config.altcha_key_prefix.clone(),
+            challenge_instance,
         )?;
         let geo = GeoDb::open(&config.country_database, &config.asn_database)?;
         let policy = Policy::new(
@@ -122,12 +130,19 @@ impl Runtime {
             config.api_prefixes.clone(),
         )
         .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
-        let captchas = CaptchaPool::start(
-            config.captcha_pool_size,
-            config.captcha_workers,
-            config.captcha_labels.clone(),
-        )?;
+        let captchas = if config.node_mode == NodeMode::Validator {
+            None
+        } else {
+            Some(CaptchaPool::start(
+                config.captcha_pool_size,
+                config.captcha_workers,
+                config.captcha_labels.clone(),
+            )?)
+        };
         let crawlers = CrawlerVerifier::start(config.crawlers.clone())?;
+        let session_cache = RefCell::new(LruCache::new(
+            NonZeroUsize::new(config.session_cache_entries).unwrap(),
+        ));
         Ok(Self {
             config,
             challenge_html,
@@ -138,47 +153,98 @@ impl Runtime {
             crawlers,
             captchas,
             tokens: Arc::new(tokens),
+            session_cache,
         })
     }
 
     pub fn evaluate(&self, incoming: &Incoming<'_>) -> anyhow::Result<Decision> {
-        if self
-            .config
-            .public_paths
-            .iter()
-            .any(|path| path == incoming.path)
+        if let Some(decision) = self.precheck(incoming) {
+            return Ok(decision);
+        }
+        self.evaluate_policy(incoming)
+    }
+
+    /// Fast exemptions that do not need header collection or a GeoIP lookup.
+    pub fn precheck(&self, incoming: &Incoming<'_>) -> Option<Decision> {
+        if matches!(incoming.method, "GET" | "HEAD")
+            && self
+                .config
+                .public_paths
+                .iter()
+                .any(|path| path == incoming.path)
         {
-            return Ok(Decision {
+            return Some(Decision {
                 action: Action::Allow,
                 reason: "public_path".into(),
+                policy_evaluated: false,
             });
         }
         let crawler = self.crawlers.status(incoming.ip, incoming.user_agent);
         match crawler {
             CrawlerStatus::Verified | CrawlerStatus::Pending => {
-                return Ok(Decision {
+                return Some(Decision {
                     action: Action::Allow,
                     reason: "crawler_verified_or_pending".into(),
+                    policy_evaluated: false,
                 });
             }
             CrawlerStatus::Impersonated => {
-                return Ok(Decision {
+                return Some(Decision {
                     action: Action::Deny,
                     reason: "crawler_identity_mismatch".into(),
+                    policy_evaluated: false,
                 });
             }
             CrawlerStatus::NotClaimed => {}
         }
-        let has_valid_session = incoming.session.is_some_and(|session| {
-            self.tokens
-                .valid_session(session, incoming.user_agent, incoming.now)
-        });
-        if has_valid_session {
-            return Ok(Decision {
+        if self.policy.is_api_bot(incoming.path, incoming.user_agent) {
+            return Some(Decision {
                 action: Action::Allow,
-                reason: "valid_session".into(),
+                reason: "declared_api_bot".into(),
+                policy_evaluated: false,
             });
         }
+        let has_valid_session = incoming.session.is_some_and(|session| {
+            self.session_is_valid(session, incoming.user_agent, incoming.now)
+        });
+        if has_valid_session {
+            return Some(Decision {
+                action: Action::Allow,
+                reason: "valid_session".into(),
+                policy_evaluated: false,
+            });
+        }
+        None
+    }
+
+    fn session_is_valid(&self, token: &str, user_agent: &str, now: u64) -> bool {
+        if token.len() != 107 {
+            return false;
+        }
+        let key: [u8; 32] = Sha256::new()
+            .chain_update(token.as_bytes())
+            .chain_update([0])
+            .chain_update(user_agent.as_bytes())
+            .finalize()
+            .into();
+        {
+            let mut cache = self.session_cache.borrow_mut();
+            if let Some(&(issued, expires)) = cache.get(&key) {
+                if now >= issued && now < expires {
+                    return true;
+                }
+                cache.pop(&key);
+            }
+        }
+        let Some(bounds) = self.tokens.session_bounds(token, user_agent, now) else {
+            return false;
+        };
+        self.session_cache.borrow_mut().put(key, bounds);
+        true
+    }
+
+    /// Evaluate only after `precheck` returns None.
+    pub fn evaluate_policy(&self, incoming: &Incoming<'_>) -> anyhow::Result<Decision> {
         let geo = self
             .geo
             .lookup(incoming.ip)
@@ -195,10 +261,12 @@ impl Runtime {
                 incoming.fetch_mode,
                 incoming.fetch_site,
             ),
+            header_names: incoming.header_names,
+            header_names_truncated: incoming.header_names_truncated,
             country: geo.country,
             asn: geo.asn,
-            crawler,
-            has_valid_session,
+            crawler: CrawlerStatus::NotClaimed,
+            has_valid_session: false,
         };
         self.policy
             .decide(&request)
@@ -207,6 +275,68 @@ impl Runtime {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn session_for_allowed_request(
+        &self,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<String> {
+        ensure!(
+            self.config.node_mode != NodeMode::Validator,
+            "automatic sessions are not issued by a validator"
+        );
+        self.tokens.issue_session(user_agent, now)
+    }
+
+    pub fn redirect_location(
+        &self,
+        original_uri: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<String> {
+        ensure!(
+            self.config.node_mode == NodeMode::Validator,
+            "redirect only applies to a validator"
+        );
+        ensure!(
+            original_uri.starts_with('/')
+                && !original_uri.starts_with("//")
+                && !original_uri.contains(['\r', '\n', '#'])
+                && original_uri.len() <= 8192,
+            "invalid original request URI"
+        );
+        let public = parse_origin(&self.config.public_origin)?;
+        let destination = format!("{}{}", public.origin().ascii_serialization(), original_uri);
+        let parsed = url::Url::parse(&destination)?;
+        ensure!(
+            parsed.origin() == public.origin(),
+            "redirect origin mismatch"
+        );
+        let ticket = self
+            .tokens
+            .redirect_ticket(parsed.as_str(), user_agent, now)?;
+        let issuer = parse_origin(&self.config.issuer_origin)?;
+        Ok(format!(
+            "{}{}/page?return_token={}",
+            issuer.origin().ascii_serialization(),
+            self.config.issuer_route_prefix,
+            ticket
+        ))
+    }
+
+    pub fn resolve_redirect(
+        &self,
+        ticket: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<String> {
+        ensure!(
+            self.config.node_mode == NodeMode::Issuer,
+            "redirect tickets are accepted only by an issuer"
+        );
+        self.tokens
+            .resolve_redirect(ticket, user_agent, now, &self.config.allowed_return_origins)
     }
 
     pub fn verifier(&self) -> Arc<Tokens> {
@@ -228,8 +358,12 @@ impl Runtime {
         &self,
         user_agent: &str,
         now: u64,
+        return_to: Option<String>,
     ) -> anyhow::Result<Option<ChallengeResponse>> {
-        let Some(prepared) = self.captchas.try_take() else {
+        let Some(pool) = &self.captchas else {
+            anyhow::bail!("validator cannot issue challenges")
+        };
+        let Some(prepared) = pool.try_take() else {
             return Ok(None);
         };
         let (ticket, altcha) = self.tokens.challenge(user_agent, prepared.answer, now)?;
@@ -238,6 +372,7 @@ impl Runtime {
             altcha,
             image_data_url: prepared.image_data_url,
             prompt_data_url: prepared.prompt_data_url,
+            return_to,
         }))
     }
 
@@ -296,11 +431,17 @@ mod tests {
         }
         let path = dir.path().join("botfilter.toml");
         fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-        let runtime = Runtime::load(&path).unwrap();
+        let runtime = Runtime::load(&path, [7; 32]).unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let session = runtime.tokens.issue_session("browser", now).unwrap();
+        assert!(runtime.session_is_valid(&session, "browser", now));
+        assert!(runtime.session_is_valid(&session, "browser", now + 1));
+        assert!(!runtime.session_is_valid(&session, "other", now + 1));
+        assert!(!runtime.session_is_valid(&session, "browser", now - 1));
+        assert!(!runtime.session_is_valid(&session, "browser", now + 3600));
         let request = Incoming {
             ip: "81.2.69.142".parse().unwrap(),
             path: "/mod/1",
@@ -311,6 +452,8 @@ mod tests {
             accept: None,
             fetch_mode: None,
             fetch_site: None,
+            header_names: &[],
+            header_names_truncated: false,
             session: None,
             now,
         };
@@ -323,9 +466,25 @@ mod tests {
             ..request
         };
         assert_eq!(runtime.evaluate(&public).unwrap().action, Action::Allow);
+        let public_write = Incoming {
+            method: "POST",
+            ..public
+        };
+        assert_eq!(
+            runtime.evaluate(&public_write).unwrap().action,
+            Action::Challenge
+        );
+        let api_bot = Incoming {
+            path: "/api/mods",
+            user_agent: "ScrapingOWDB/test/1",
+            ..public
+        };
+        let decision = runtime.evaluate(&api_bot).unwrap();
+        assert_eq!(decision.action, Action::Allow);
+        assert!(!decision.policy_evaluated);
         let deadline = Instant::now() + Duration::from_secs(10);
         let challenge = loop {
-            if let Some(challenge) = runtime.challenge(public.user_agent, now).unwrap() {
+            if let Some(challenge) = runtime.challenge(public.user_agent, now, None).unwrap() {
                 break challenge;
             }
             assert!(Instant::now() < deadline, "CAPTCHA preparation timed out");

@@ -96,6 +96,12 @@ http {{
         except urllib.error.HTTPError as error:
             assert error.code == 403
             assert "Проверим, что вы человек" in error.read().decode()
+        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0"})
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            raise AssertionError("browser claim without expected request headers was not challenged")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
         request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0", "Accept": "*/*", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
         try:
             urllib.request.urlopen(request, timeout=2)
@@ -177,6 +183,24 @@ http {{
         time.sleep(0.1)
         with urllib.request.urlopen(base + "/apis", timeout=2) as response:
             assert response.read() == b"ok"
+        if master:
+            process.terminate(); process.wait(timeout=5)
+            process = subprocess.Popen([str(nginx), "-p", str(temp), "-c", str(temp / "nginx.conf")], stderr=subprocess.PIPE)
+            for _ in range(100):
+                try:
+                    with urllib.request.urlopen(base + "/apis", timeout=0.2) as response: assert response.read() == b"ok"
+                    break
+                except (OSError, urllib.error.URLError):
+                    if process.poll() is not None: raise RuntimeError(process.stderr.read().decode())
+                    time.sleep(0.05)
+            else: raise RuntimeError("nginx did not restart")
+            try:
+                verify(points)
+                raise AssertionError("a solved challenge survived a complete restart")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403
+            request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": ua, "Sec-CH-UA": '"Chromium";v="140"', "Cookie": cookie.split(';', 1)[0]})
+            with urllib.request.urlopen(request, timeout=2) as response: assert response.read() == b"ok"
         print("NGINX module serves and verifies the challenge and permits the resulting session")
     finally:
         process.terminate()

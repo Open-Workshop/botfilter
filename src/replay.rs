@@ -9,14 +9,18 @@ use ngx::{
         ngx_shmtx_unlock, ngx_slab_calloc, ngx_slab_pool_t, ngx_str_t,
     },
 };
+use rand::{TryRngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
 #[repr(C)]
 struct Header {
+    magic: u64,
     capacity: usize,
+    instance_nonce: [u8; 32],
 }
+const MAGIC: u64 = 0x42465245504c5931;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Slot {
@@ -62,7 +66,7 @@ unsafe extern "C" fn initialize(zone: *mut ngx_shm_zone_t, _: *mut c_void) -> ng
     }
     let existing = unsafe { (*pool).data.cast::<Header>() };
     if !existing.is_null() {
-        return if unsafe { (*existing).capacity } == capacity {
+        return if unsafe { (*existing).capacity == capacity && (*existing).magic == MAGIC } {
             Status::NGX_OK
         } else {
             Status::NGX_ERROR
@@ -79,11 +83,33 @@ unsafe extern "C" fn initialize(zone: *mut ngx_shm_zone_t, _: *mut c_void) -> ng
     if header.is_null() {
         return Status::NGX_ERROR.into();
     }
+    let mut nonce = [0u8; 32];
+    if OsRng.try_fill_bytes(&mut nonce).is_err() {
+        return Status::NGX_ERROR.into();
+    }
     unsafe {
+        (*header).magic = MAGIC;
         (*header).capacity = capacity;
+        (*header).instance_nonce = nonce;
         (*pool).data = header.cast();
     }
     Status::NGX_OK.into()
+}
+
+/// A new zone (and therefore a full restart) gets a new challenge namespace.
+pub unsafe fn instance_nonce(zone: *mut ngx_shm_zone_t) -> Option<[u8; 32]> {
+    if zone.is_null() {
+        return None;
+    }
+    let pool = unsafe { (*zone).shm.addr.cast::<ngx_slab_pool_t>() };
+    if pool.is_null() {
+        return None;
+    }
+    let header = unsafe { (*pool).data.cast::<Header>() };
+    if header.is_null() || unsafe { (*header).magic != MAGIC } {
+        return None;
+    }
+    Some(unsafe { (*header).instance_nonce })
 }
 
 struct Guard(*mut ngx::ffi::ngx_shmtx_t);

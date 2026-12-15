@@ -157,6 +157,7 @@ dependencies = [
  "tokio",
  "toml",
  "ureq",
+ "url",
 ]
 
 [[package]]

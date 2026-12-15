@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, net::IpAddr, rc::Rc};
 
-use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, VmState};
 
 use crate::fingerprint::{Browser, Fingerprint, HintMatch};
 
@@ -27,6 +27,8 @@ pub enum Action {
 pub struct Decision {
     pub action: Action,
     pub reason: String,
+    /// Only a policy-evaluated allow may receive a pre-emptive shared session.
+    pub policy_evaluated: bool,
 }
 
 pub struct Request<'a> {
@@ -37,6 +39,8 @@ pub struct Request<'a> {
     pub http_version: &'a str,
     pub fingerprint: Fingerprint,
     pub http_headers: HintMatch,
+    pub header_names: &'a [&'a str],
+    pub header_names_truncated: bool,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
     pub crawler: CrawlerStatus,
@@ -47,12 +51,19 @@ pub struct Request<'a> {
 /// threads. No DNS, network or filesystem operations are exposed to the policy.
 pub struct Policy {
     lua: Lua,
-    function: RegistryKey,
+    function: Function,
+    request_function: Function,
     ticks: Rc<Cell<u32>>,
     api_prefixes: Vec<String>,
 }
 
 impl Policy {
+    pub fn is_api_bot(&self, path: &str, user_agent: &str) -> bool {
+        self.api_prefixes
+            .iter()
+            .any(|prefix| path_matches(path, prefix))
+            && is_declared_api_bot(user_agent)
+    }
     pub fn new(
         script: &str,
         memory_bytes: usize,
@@ -80,10 +91,25 @@ impl Policy {
             },
         )?;
         let function: Function = lua.load(script).set_name("botfilter policy").eval()?;
-        let function = lua.create_registry_value(function)?;
+        // Transfer fields in one call; Lua builds a fresh table so a scenario
+        // cannot observe another request by retaining a previous input table.
+        let factory: Function = lua.load(r#"
+            return function(policy)
+              return function(ip, path, method, ua, version, names_text, truncated, headers, country, asn, browser, hint)
+                local names = {}
+                for name in string.gmatch(names_text, '[^,]+') do names[#names + 1] = string.lower(name) end
+                return policy({ stage='request', ip=ip, path=path, method=method,
+                  user_agent=ua, http_version=version, header_names=names,
+                  header_names_truncated=truncated, http_headers=headers, country=country,
+                  asn=asn, browser=browser, client_hint=hint })
+              end
+            end
+        "#).set_name("botfilter request adapter").eval()?;
+        let request_function: Function = factory.call(function.clone())?;
         Ok(Self {
             lua,
             function,
+            request_function,
             ticks,
             api_prefixes,
         })
@@ -99,53 +125,42 @@ impl Policy {
             }
             CrawlerStatus::NotClaimed => {}
         }
-        if self
-            .api_prefixes
-            .iter()
-            .any(|prefix| path_matches(request.path, prefix))
-            && is_declared_api_bot(request.user_agent)
-        {
+        if self.is_api_bot(request.path, request.user_agent) {
             return Ok(decision(Action::Allow, "declared_api_bot"));
         }
         if request.has_valid_session {
             return Ok(decision(Action::Allow, "valid_session"));
         }
         self.ticks.set(0);
-        let input = self.lua.create_table()?;
-        input.set("stage", "request")?;
-        input.set("ip", request.ip.to_string())?;
-        input.set("path", request.path)?;
-        input.set("method", request.method)?;
-        input.set("user_agent", request.user_agent)?;
-        input.set("http_version", request.http_version)?;
-        input.set(
-            "http_headers",
+        let names = request.header_names.join(",");
+        let result: Table = self.request_function.call((
+            request.ip.to_string(),
+            request.path,
+            request.method,
+            request.user_agent,
+            request.http_version,
+            names,
+            request.header_names_truncated,
             match request.http_headers {
                 HintMatch::Match => "match",
                 HintMatch::Mismatch => "mismatch",
                 HintMatch::Unknown => "unknown",
             },
-        )?;
-        input.set("country", request.country)?;
-        input.set("asn", request.asn)?;
-        input.set(
-            "browser",
+            request.country,
+            request.asn,
             match request.fingerprint.browser {
                 Browser::Firefox => "firefox",
                 Browser::Chromium => "chromium",
                 Browser::Safari => "safari",
                 Browser::Other => "other",
             },
-        )?;
-        input.set(
-            "client_hint",
             match request.fingerprint.client_hint {
                 HintMatch::Match => "match",
                 HintMatch::Mismatch => "mismatch",
                 HintMatch::Unknown => "unknown",
             },
-        )?;
-        self.call(input)
+        ))?;
+        Self::parse_decision(result)
     }
 
     pub fn decide_browser(
@@ -164,8 +179,11 @@ impl Policy {
     }
 
     fn call(&self, input: Table) -> mlua::Result<Decision> {
-        let function: Function = self.lua.registry_value(&self.function)?;
-        let result: Table = function.call(input)?;
+        let result: Table = self.function.call(input)?;
+        Self::parse_decision(result)
+    }
+
+    fn parse_decision(result: Table) -> mlua::Result<Decision> {
         let action: String = result.get("action")?;
         let reason: String = result.get("reason")?;
         if reason.is_empty() || reason.len() > 128 || !reason.is_ascii() {
@@ -183,7 +201,11 @@ impl Policy {
                 ));
             }
         };
-        Ok(Decision { action, reason })
+        Ok(Decision {
+            action,
+            reason,
+            policy_evaluated: true,
+        })
     }
 }
 
@@ -191,6 +213,7 @@ fn decision(action: Action, reason: &str) -> Decision {
     Decision {
         action,
         reason: reason.into(),
+        policy_evaluated: false,
     }
 }
 
@@ -235,6 +258,8 @@ mod tests {
             http_version: "HTTP/2",
             fingerprint: crate::fingerprint::assess(ua, None),
             http_headers: HintMatch::Unknown,
+            header_names: &[],
+            header_names_truncated: false,
             country: Some("RU"),
             asn: Some(64500),
             crawler,
@@ -315,7 +340,11 @@ mod tests {
             policy
                 .decide(&request("browser", "/", CrawlerStatus::NotClaimed))
                 .unwrap(),
-            decision(Action::Challenge, "network")
+            Decision {
+                action: Action::Challenge,
+                reason: "network".into(),
+                policy_evaluated: true
+            }
         );
     }
 
@@ -330,6 +359,37 @@ mod tests {
         assert_eq!(
             policy.decide_browser("browser", false, 2).unwrap().action,
             Action::Allow
+        );
+    }
+
+    #[test]
+    fn lua_receives_observed_header_names_and_truncation() {
+        let script = "return function(r) if r.header_names[1] == 'accept' and not r.header_names_truncated then return {action='challenge', reason='order'} end return {action='allow', reason='unknown'} end";
+        let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
+        let mut req = request("browser", "/", CrawlerStatus::NotClaimed);
+        req.header_names = &["accept", "user-agent"];
+        assert_eq!(policy.decide(&req).unwrap().reason, "order");
+        req.header_names_truncated = true;
+        assert_eq!(policy.decide(&req).unwrap().reason, "unknown");
+    }
+
+    #[test]
+    fn lua_scenarios_cannot_observe_a_later_request_through_an_old_table() {
+        let script = "local previous; return function(r) local answer='first'; if previous then answer=previous.path end; previous=r; return {action='allow', reason=answer} end";
+        let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
+        assert_eq!(
+            policy
+                .decide(&request("browser", "/first", CrawlerStatus::NotClaimed))
+                .unwrap()
+                .reason,
+            "first"
+        );
+        assert_eq!(
+            policy
+                .decide(&request("browser", "/second", CrawlerStatus::NotClaimed))
+                .unwrap()
+                .reason,
+            "/first"
         );
     }
 

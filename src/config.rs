@@ -7,6 +7,14 @@ use crate::crawler::CrawlerConfig;
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeMode {
+    Standalone,
+    Issuer,
+    Validator,
+}
+
 /// The service cannot start with a partial configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,14 +27,24 @@ pub struct Config {
     pub cookie_name: String,
     pub verification_thread_pool: String,
     pub max_verify_body_bytes: usize,
+    pub max_fingerprint_headers: usize,
+    pub session_cache_entries: usize,
     pub replay_zone_name: String,
     pub replay_zone_bytes: usize,
     pub replay_slots: usize,
+    pub node_mode: NodeMode,
+    pub public_origin: String,
+    pub issuer_origin: String,
+    pub issuer_route_prefix: String,
+    pub allowed_return_origins: Vec<String>,
+    pub cookie_domain: String,
     pub country_database: PathBuf,
     pub asn_database: PathBuf,
     pub secret_file: PathBuf,
     pub captcha_pool_size: usize,
     pub captcha_workers: usize,
+    pub captcha_retry_attempts: u8,
+    pub captcha_retry_ms: u64,
     pub captcha_labels: Vec<String>,
     pub altcha_cost: u32,
     pub altcha_key_prefix: String,
@@ -81,16 +99,25 @@ impl Config {
             "invalid cookie_name"
         );
         ensure!(
-            !self.verification_thread_pool.is_empty()
-                && self
-                    .verification_thread_pool
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+            (self.node_mode == NodeMode::Validator && self.verification_thread_pool.is_empty())
+                || (!self.verification_thread_pool.is_empty()
+                    && self
+                        .verification_thread_pool
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
             "invalid verification_thread_pool"
         );
         ensure!(
             (1024..=1_048_576).contains(&self.max_verify_body_bytes),
             "invalid maximum verification body size"
+        );
+        ensure!(
+            (1..=256).contains(&self.max_fingerprint_headers),
+            "invalid fingerprint header limit"
+        );
+        ensure!(
+            (1..=1_000_000).contains(&self.session_cache_entries),
+            "invalid session cache capacity"
         );
         ensure!(
             !self.replay_zone_name.is_empty()
@@ -110,12 +137,70 @@ impl Config {
             "invalid replay shared-memory size"
         );
         ensure!(
+            self.cookie_domain.is_empty()
+                || (self.cookie_domain.is_ascii()
+                    && !self.cookie_domain.starts_with('.')
+                    && !self.cookie_domain.ends_with('.')
+                    && self
+                        .cookie_domain
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))),
+            "invalid cookie_domain"
+        );
+        if self.node_mode != NodeMode::Standalone {
+            let public = parse_origin(&self.public_origin)?;
+            let issuer = parse_origin(&self.issuer_origin)?;
+            ensure!(
+                !self.cookie_domain.is_empty(),
+                "shared cookie_domain is required"
+            );
+            ensure!(
+                domain_covers(public.host_str().unwrap(), &self.cookie_domain),
+                "cookie_domain does not cover public_origin"
+            );
+            ensure!(
+                domain_covers(issuer.host_str().unwrap(), &self.cookie_domain),
+                "cookie_domain does not cover issuer_origin"
+            );
+            ensure!(
+                valid_route(&self.issuer_route_prefix),
+                "invalid issuer_route_prefix"
+            );
+            if self.node_mode == NodeMode::Issuer {
+                ensure!(
+                    public.origin() == issuer.origin(),
+                    "issuer public_origin must match issuer_origin"
+                );
+                ensure!(
+                    self.route_prefix == self.issuer_route_prefix,
+                    "issuer route prefixes must match"
+                );
+                ensure!(
+                    !self.allowed_return_origins.is_empty(),
+                    "issuer requires allowed return origins"
+                );
+            }
+        }
+        for origin in &self.allowed_return_origins {
+            let origin = parse_origin(origin)?;
+            if self.node_mode == NodeMode::Issuer {
+                ensure!(
+                    domain_covers(origin.host_str().unwrap(), &self.cookie_domain),
+                    "cookie_domain does not cover return origin"
+                );
+            }
+        }
+        ensure!(
             (1..=1024).contains(&self.captcha_pool_size),
             "captcha_pool_size must be 1..=1024"
         );
         ensure!(
             (1..=16).contains(&self.captcha_workers),
             "captcha_workers must be 1..=16"
+        );
+        ensure!(
+            self.captcha_retry_attempts <= 10 && (100..=5000).contains(&self.captcha_retry_ms),
+            "invalid CAPTCHA retry policy"
         );
         ensure!(
             (1..=1_000_000).contains(&self.altcha_cost),
@@ -164,6 +249,37 @@ impl Config {
     }
 }
 
+fn valid_route(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("//")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-'))
+}
+
+pub fn parse_origin(value: &str) -> anyhow::Result<url::Url> {
+    let url = url::Url::parse(value)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "origin must be an HTTPS origin without path, credentials or query"
+    );
+    Ok(url)
+}
+
+fn domain_covers(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host.len() > domain.len()
+            && host.as_bytes().get(host.len() - domain.len() - 1) == Some(&b'.')
+            && host.as_bytes()[host.len() - domain.len()..].eq_ignore_ascii_case(domain.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +301,15 @@ mod tests {
         let path = dir.path().join("invalid.toml");
         fs::write(&path, "session_ttl_seconds = 3600\n").unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn origins_and_cookie_domains_are_validated() {
+        assert!(parse_origin("https://storage.example.test:8443").is_ok());
+        assert!(parse_origin("http://storage.example.test").is_err());
+        assert!(parse_origin("https://example.test@evil.test").is_err());
+        assert!(parse_origin("https://example.test/path").is_err());
+        assert!(domain_covers("storage.example.test", "example.test"));
+        assert!(!domain_covers("evil-example.test", "example.test"));
     }
 }
