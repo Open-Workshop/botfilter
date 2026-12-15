@@ -6,10 +6,12 @@ pub mod crawler;
 mod crawler_feed;
 pub mod fingerprint;
 pub mod geo;
-#[cfg(feature = "nginx-module")]
+// NGINX symbols are provided by the host process when the shared module is
+// loaded. A standalone Rust unit-test executable does not have those symbols.
+#[cfg(all(feature = "nginx-module", not(test)))]
 mod nginx;
 pub mod policy;
-#[cfg(feature = "nginx-module")]
+#[cfg(all(feature = "nginx-module", not(test)))]
 mod replay;
 pub mod runtime;
 pub mod token;

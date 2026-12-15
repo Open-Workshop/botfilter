@@ -229,10 +229,11 @@ impl CrawlerVerifier {
             .as_ref()
             .and_then(|feed| feed.load_full())
             .and_then(|snapshot| snapshot.revision_if_fresh());
-        if let Some(entry) = cache.get(&key) {
-            if entry.expires > now && entry.feed_revision == feed_revision {
-                return entry.status;
-            }
+        if let Some(entry) = cache.get(&key)
+            && entry.expires > now
+            && entry.feed_revision == feed_revision
+        {
+            return entry.status;
         }
         let generation = self.sequence.fetch_add(1, Ordering::Relaxed);
         if self.queue.try_send(Job { key, generation }).is_ok() {
@@ -298,21 +299,20 @@ fn dns_worker(
         } else {
             success_ttl
         };
-        if let Ok(mut cache) = cache.lock() {
-            if cache
+        if let Ok(mut cache) = cache.lock()
+            && cache
                 .peek(&job.key)
                 .is_some_and(|entry| entry.generation == job.generation)
-            {
-                cache.put(
-                    job.key,
-                    Entry {
-                        status: result,
-                        expires: Instant::now() + ttl,
-                        generation: job.generation,
-                        feed_revision,
-                    },
-                );
-            }
+        {
+            cache.put(
+                job.key,
+                Entry {
+                    status: result,
+                    expires: Instant::now() + ttl,
+                    generation: job.generation,
+                    feed_revision,
+                },
+            );
         }
     }
 }
