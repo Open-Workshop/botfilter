@@ -36,7 +36,7 @@ use arc_swap::ArcSwapOption;
 #[serde(deny_unknown_fields)]
 pub struct CrawlerRule {
     pub name: String,
-    pub user_agent_token: String,
+    pub user_agent_tokens: Vec<String>,
     /// Full DNS suffixes, without wildcard syntax. Empty means no DNS method.
     pub dns_suffixes: Vec<String>,
     /// Provider-published networks. Refresh and provenance are operator duties.
@@ -121,8 +121,11 @@ impl CrawlerConfig {
         );
         for rule in &self.rules {
             ensure!(
-                !rule.name.is_empty() && !rule.user_agent_token.is_empty(),
-                "crawler name and UA token must not be empty"
+                !rule.name.is_empty()
+                    && !rule.user_agent_tokens.is_empty()
+                    && rule.user_agent_tokens.len() <= 64
+                    && rule.user_agent_tokens.iter().all(|token| !token.is_empty()),
+                "crawler name and UA tokens must not be empty"
             );
             ensure!(
                 rule.dns_suffixes.iter().all(|s| !s.is_empty()
@@ -201,12 +204,11 @@ impl CrawlerVerifier {
 
     /// Never waits for a DNS lookup or a busy cache lock.
     pub fn status(&self, ip: IpAddr, user_agent: &str) -> CrawlerStatus {
-        let Some((rule_index, rule)) = self
-            .rules
-            .iter()
-            .enumerate()
-            .find(|(_, r)| user_agent.contains(&r.user_agent_token))
-        else {
+        let Some((rule_index, rule)) = self.rules.iter().enumerate().find(|(_, r)| {
+            r.user_agent_tokens
+                .iter()
+                .any(|token| user_agent.contains(token))
+        }) else {
             return CrawlerStatus::NotClaimed;
         };
         if rule.networks.iter().any(|net| net.contains(&ip)) {
@@ -498,7 +500,7 @@ mod tests {
         let config = CrawlerConfig {
             rules: vec![CrawlerRule {
                 name: "example".into(),
-                user_agent_token: "ExampleBot/".into(),
+                user_agent_tokens: vec!["ExampleBot/".into(), "ExampleImages/".into()],
                 dns_suffixes: vec![],
                 networks: vec!["192.0.2.0/24".parse().unwrap()],
                 feed: None,
@@ -513,6 +515,10 @@ mod tests {
         let verifier = CrawlerVerifier::start(config).unwrap();
         assert_eq!(
             verifier.status("192.0.2.4".parse().unwrap(), "ExampleBot/1"),
+            CrawlerStatus::Verified
+        );
+        assert_eq!(
+            verifier.status("192.0.2.4".parse().unwrap(), "ExampleImages/2"),
             CrawlerStatus::Verified
         );
         assert_eq!(
@@ -537,7 +543,7 @@ mod tests {
         };
         let rules = Arc::new(vec![CrawlerRule {
             name: "test".into(),
-            user_agent_token: "TestBot".into(),
+            user_agent_tokens: vec!["TestBot".into()],
             dns_suffixes: vec![],
             networks: vec![],
             feed: Some(feed),
