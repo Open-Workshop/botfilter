@@ -21,10 +21,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     temp = pathlib.Path(temp)
     (temp / "logs").mkdir()
     (temp / "secret").write_bytes(os.urandom(32))
-    policy = (root / "examples/policy.lua").read_text().replace(
-        'return { action = "allow", reason = "verification_signals" }',
-        'if request.webdriver then return { action = "deny", reason = "webdriver" } end return { action = "allow", reason = "verification_signals" }',
-    )
+    policy = (root / "examples/policy.lua").read_text()
     (temp / "policy.lua").write_text(policy)
     source = (root / "examples/botfilter.toml").read_text()
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)

@@ -6,6 +6,7 @@ local monitored_countries = { ["ZZ"] = true }
 return function(request)
     if request.stage == "verification" then
         -- webdriver and languages are client-reported hints, not proof.
+        if request.webdriver then return { action = "deny", reason = "webdriver" } end
         return { action = "allow", reason = "verification_signals" }
     end
     local score = 0

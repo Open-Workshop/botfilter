@@ -10,7 +10,7 @@ const available = readdirSync(browserHome).filter(name => /^chromium-\d+$/.test(
 const executablePath = configuredBrowser || available.map(name => join(browserHome, name, 'chrome-win64', 'chrome.exe')).find(existsSync);
 if (!executablePath) throw new Error('No local Chromium executable found');
 const browser = await chromium.launch({ executablePath, headless: true,
-  args: [`--host-resolver-rules=MAP *.bf.test ${hostAddress}`, '--no-proxy-server'] });
+  args: [`--host-resolver-rules=MAP *.bf.test ${hostAddress}`, '--no-proxy-server', '--disable-blink-features=AutomationControlled'] });
 try {
   const context = await browser.newContext({ ignoreHTTPSErrors: true,
     userAgent: 'Firefox/140.0', extraHTTPHeaders: { 'Sec-CH-UA': '"Chromium";v="140"' } });
@@ -24,6 +24,7 @@ try {
   const payload = page.waitForResponse(response => response.url().startsWith(issuer + '/__botfilter/challenge?') && response.status() === 200);
   payload.catch(() => {}); // Preserve the original navigation error if startup fails.
   await page.goto(storage + '/mod/1?download=1', { waitUntil: 'domcontentloaded' });
+  if (await page.evaluate(() => navigator.webdriver)) throw new Error('Expected normal-browser verification signals');
   const challenge = await (await payload).json();
   if (challengeRequests < 2) throw new Error('CAPTCHA pool retry was not exercised');
   if (challenge.return_to !== storage + '/mod/1?download=1') throw new Error('Unexpected return URL');
