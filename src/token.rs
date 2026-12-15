@@ -34,6 +34,7 @@ struct Session {
     user_agent: [u8; 32],
 }
 
+#[derive(Clone)]
 pub struct Tokens {
     cipher: XChaCha20Poly1305,
     altcha_secret: String,

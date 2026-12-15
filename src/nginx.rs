@@ -1,0 +1,647 @@
+//! NGINX access-phase adapter and asynchronous challenge verification.
+
+use std::{
+    cell::RefCell,
+    ffi::{c_char, c_void},
+    net::IpAddr,
+    path::PathBuf,
+    ptr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ngx::{
+    core::{Buffer, NgxStr, Status},
+    ffi::{
+        NGX_CONF_TAKE1, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
+        NGX_LOG_EMERG, NGX_PROCESS_HELPER, ngx_array_push, ngx_command_t, ngx_conf_t, ngx_cycle_t,
+        ngx_event_t, ngx_http_finalize_request, ngx_http_handler_pt, ngx_http_module_t,
+        ngx_http_phases_NGX_HTTP_ACCESS_PHASE, ngx_http_read_client_request_body,
+        ngx_http_request_t, ngx_int_t, ngx_log_t, ngx_module_t, ngx_shm_zone_t, ngx_str_t,
+        ngx_thread_pool_get, ngx_thread_pool_t, ngx_thread_task_alloc, ngx_thread_task_post,
+    },
+    http::{self, HTTPStatus, HttpModule, HttpModuleMainConf, NgxHttpCoreModule},
+    ngx_conf_log_error, ngx_string,
+};
+use serde::Deserialize;
+
+use crate::{
+    config::Config,
+    policy::Action,
+    replay,
+    runtime::{Incoming, Runtime},
+    token::Tokens,
+};
+
+struct MainConf {
+    path: Option<PathBuf>,
+    replay_zone: *mut ngx_shm_zone_t,
+}
+impl Default for MainConf {
+    fn default() -> Self {
+        Self {
+            path: None,
+            replay_zone: ptr::null_mut(),
+        }
+    }
+}
+struct Worker {
+    runtime: Runtime,
+    verification_pool: *mut ngx_thread_pool_t,
+    replay_zone: *mut ngx_shm_zone_t,
+}
+thread_local! { static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) }; }
+
+struct Module;
+unsafe impl HttpModuleMainConf for Module {
+    type MainConf = MainConf;
+}
+impl HttpModule for Module {
+    fn module() -> &'static ngx_module_t {
+        unsafe { &*ptr::addr_of!(ngx_http_botfilter_module) }
+    }
+
+    unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
+        if Module::main_conf(unsafe { &*cf }).is_none_or(|config| config.path.is_none()) {
+            ngx_conf_log_error!(NGX_LOG_EMERG, cf, "botfilter_config is required");
+            return Status::NGX_ERROR.into();
+        }
+        let Some(main) = Module::main_conf_mut(unsafe { &*cf }) else {
+            return Status::NGX_ERROR.into();
+        };
+        let Some(path) = main.path.as_ref() else {
+            return Status::NGX_ERROR.into();
+        };
+        let Ok(config) = Config::load(path) else {
+            return Status::NGX_ERROR.into();
+        };
+        let Some(zone) = (unsafe { replay::configure(cf, &config) }) else {
+            return Status::NGX_ERROR.into();
+        };
+        main.replay_zone = zone;
+        let Some(core) = NgxHttpCoreModule::main_conf_mut(unsafe { &*cf }) else {
+            return Status::NGX_ERROR.into();
+        };
+        let handlers = &mut core.phases[ngx_http_phases_NGX_HTTP_ACCESS_PHASE as usize].handlers;
+        let entry = unsafe { ngx_array_push(handlers).cast::<ngx_http_handler_pt>() };
+        if entry.is_null() {
+            return Status::NGX_ERROR.into();
+        }
+        unsafe {
+            *entry = Some(access_handler);
+        }
+        Status::NGX_OK.into()
+    }
+}
+
+static mut COMMANDS: [ngx_command_t; 2] = [
+    ngx_command_t {
+        name: ngx_string!("botfilter_config"),
+        type_: (NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1) as usize,
+        set: Some(set_config),
+        conf: NGX_HTTP_MAIN_CONF_OFFSET,
+        offset: 0,
+        post: ptr::null_mut(),
+    },
+    ngx_command_t::empty(),
+];
+
+static CONTEXT: ngx_http_module_t = ngx_http_module_t {
+    preconfiguration: None,
+    postconfiguration: Some(Module::postconfiguration),
+    create_main_conf: Some(Module::create_main_conf),
+    init_main_conf: None,
+    create_srv_conf: None,
+    merge_srv_conf: None,
+    create_loc_conf: None,
+    merge_loc_conf: None,
+};
+
+ngx::ngx_modules!(ngx_http_botfilter_module);
+#[used]
+#[allow(non_upper_case_globals)]
+pub static mut ngx_http_botfilter_module: ngx_module_t = ngx_module_t {
+    ctx: &raw const CONTEXT as _,
+    commands: unsafe { &raw mut COMMANDS[0] },
+    type_: NGX_HTTP_MODULE as usize,
+    init_module: Some(init_module),
+    init_process: Some(init_process),
+    exit_process: Some(exit_process),
+    ..ngx_module_t::default()
+};
+
+unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
+    let Some(main) = Module::main_conf(unsafe { &*cycle }) else {
+        return Status::NGX_ERROR.into();
+    };
+    let Some(path) = main.path.as_ref() else {
+        return Status::NGX_ERROR.into();
+    };
+    let Ok(config) = Config::load(path) else {
+        return Status::NGX_ERROR.into();
+    };
+    let pool_name = &config.verification_thread_pool;
+    let mut name = ngx_str_t {
+        len: pool_name.len(),
+        data: pool_name.as_ptr() as *mut u8,
+    };
+    if unsafe { ngx_thread_pool_get(cycle, &mut name) }.is_null() {
+        eprintln!("botfilter: configured verification thread pool does not exist");
+        return Status::NGX_ERROR.into();
+    }
+    Status::NGX_OK.into()
+}
+
+extern "C" fn set_config(
+    cf: *mut ngx_conf_t,
+    _: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    let args: &[ngx_str_t] = unsafe { (*(*cf).args).as_slice() };
+    let Ok(value) = args[1].to_str() else {
+        return ngx::core::NGX_CONF_ERROR;
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() || Runtime::validate(&path).is_err() {
+        ngx_conf_log_error!(
+            NGX_LOG_EMERG,
+            cf,
+            "botfilter_config must be an absolute path to a valid configuration"
+        );
+        return ngx::core::NGX_CONF_ERROR;
+    }
+    let config = unsafe { &mut *conf.cast::<MainConf>() };
+    if config.path.is_some() {
+        return ngx::core::NGX_CONF_ERROR;
+    }
+    config.path = Some(path);
+    ngx::core::NGX_CONF_OK
+}
+
+unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
+    if unsafe { ngx::ffi::ngx_process } == NGX_PROCESS_HELPER as usize {
+        return Status::NGX_OK.into();
+    }
+    let Some(main) = Module::main_conf(unsafe { &*cycle }) else {
+        return Status::NGX_ERROR.into();
+    };
+    let Some(path) = main.path.as_ref() else {
+        return Status::NGX_ERROR.into();
+    };
+    match Runtime::load(path) {
+        Ok(runtime) => {
+            let pool_name = &runtime.config().verification_thread_pool;
+            let mut name = ngx_str_t {
+                len: pool_name.len(),
+                data: pool_name.as_ptr() as *mut u8,
+            };
+            let pool = unsafe { ngx_thread_pool_get(cycle, &mut name) };
+            if pool.is_null() {
+                eprintln!("botfilter: configured verification thread pool does not exist");
+                return Status::NGX_ERROR.into();
+            }
+            WORKER.with(|worker| {
+                *worker.borrow_mut() = Some(Worker {
+                    runtime,
+                    verification_pool: pool,
+                    replay_zone: main.replay_zone,
+                })
+            });
+            Status::NGX_OK.into()
+        }
+        Err(error) => {
+            eprintln!("botfilter worker initialization failed: {error:#}");
+            Status::NGX_ERROR.into()
+        }
+    }
+}
+
+unsafe extern "C" fn exit_process(_: *mut ngx_cycle_t) {
+    WORKER.with(|worker| *worker.borrow_mut() = None);
+}
+
+unsafe extern "C" fn access_handler(raw: *mut ngx_http_request_t) -> ngx_int_t {
+    let request = unsafe { http::Request::from_ngx_http_request(raw) };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request)))
+        .unwrap_or_else(|_| HTTPStatus::INTERNAL_SERVER_ERROR.into())
+        .into()
+}
+
+fn handle(request: &mut http::Request) -> Status {
+    let path = match request.path().to_str() {
+        Ok(path) => path.to_owned(),
+        Err(_) => return HTTPStatus::BAD_REQUEST.into(),
+    };
+    let user_agent = request
+        .user_agent()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let client_hint = header(request, "sec-ch-ua").map(str::to_owned);
+    let accept = header(request, "accept").map(str::to_owned);
+    let fetch_mode = header(request, "sec-fetch-mode").map(str::to_owned);
+    let fetch_site = header(request, "sec-fetch-site").map(str::to_owned);
+    let address = unsafe { NgxStr::from_ngx_str((*request.connection()).addr_text) };
+    let Ok(ip) = address.to_str().unwrap_or("").parse::<IpAddr>() else {
+        return HTTPStatus::BAD_REQUEST.into();
+    };
+    let method = unsafe { NgxStr::from_ngx_str(request.as_ref().method_name) }
+        .to_str()
+        .unwrap_or("")
+        .to_owned();
+    let protocol = unsafe { NgxStr::from_ngx_str(request.as_ref().http_protocol) }
+        .to_str()
+        .unwrap_or("")
+        .to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    WORKER.with(|worker| {
+        let worker = worker.borrow();
+        let Some(worker) = worker.as_ref() else {
+            return HTTPStatus::SERVICE_UNAVAILABLE.into();
+        };
+        let runtime = &worker.runtime;
+        let cookie = header(request, "cookie")
+            .and_then(|value| {
+                value.split(';').find_map(|part| {
+                    let (name, value) = part.trim().split_once('=')?;
+                    (name == runtime.config().cookie_name).then_some(value)
+                })
+            })
+            .map(str::to_owned);
+        let route = path
+            .strip_prefix(&runtime.config().route_prefix)
+            .filter(|tail| tail.starts_with('/'))
+            .unwrap_or("");
+        match route {
+            "/challenge.js" if method == "GET" => {
+                return respond(
+                    request,
+                    HTTPStatus::OK,
+                    "application/javascript",
+                    &runtime.browser_script,
+                );
+            }
+            "/challenge" if method == "GET" => {
+                return match runtime.challenge(&user_agent, now) {
+                    Ok(Some(challenge)) => match serde_json::to_vec(&challenge) {
+                        Ok(json) => respond(request, HTTPStatus::OK, "application/json", &json),
+                        Err(_) => HTTPStatus::INTERNAL_SERVER_ERROR.into(),
+                    },
+                    _ => HTTPStatus::SERVICE_UNAVAILABLE.into(),
+                };
+            }
+            "/verify" if method == "POST" => {
+                return begin_verification(request, runtime.config().max_verify_body_bytes);
+            }
+            other if !other.is_empty() => return HTTPStatus::NOT_FOUND.into(),
+            _ => {}
+        }
+        let incoming = Incoming {
+            ip,
+            path: &path,
+            method: &method,
+            user_agent: &user_agent,
+            http_version: &protocol,
+            client_hint: client_hint.as_deref(),
+            accept: accept.as_deref(),
+            fetch_mode: fetch_mode.as_deref(),
+            fetch_site: fetch_site.as_deref(),
+            session: cookie.as_deref(),
+            now,
+        };
+        match runtime.evaluate(&incoming) {
+            Ok(decision) => match decision.action {
+                Action::Allow => Status::NGX_DECLINED,
+                Action::Challenge => respond(
+                    request,
+                    HTTPStatus::FORBIDDEN,
+                    "text/html; charset=utf-8",
+                    runtime.challenge_html.as_bytes(),
+                ),
+                Action::Deny => respond(
+                    request,
+                    HTTPStatus::FORBIDDEN,
+                    "text/html; charset=utf-8",
+                    runtime.denied_html.as_bytes(),
+                ),
+            },
+            Err(error) => {
+                eprintln!("botfilter policy error: {error:#}");
+                HTTPStatus::INTERNAL_SERVER_ERROR.into()
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    ticket: String,
+    points: Vec<caprs::Point>,
+    solution: altcha::Solution,
+    browser_signals: Option<BrowserSignals>,
+}
+
+#[derive(Deserialize)]
+struct BrowserSignals {
+    webdriver: bool,
+    languages: u32,
+}
+
+struct VerifyJob {
+    request: *mut ngx_http_request_t,
+    verifier: Arc<Tokens>,
+    body: VerifyBody,
+    user_agent: String,
+    cookie_name: String,
+    result: Option<String>,
+}
+
+fn begin_verification(request: &mut http::Request, maximum: usize) -> Status {
+    let length = request.as_ref().headers_in.content_length_n;
+    if length <= 0 || length as u64 > maximum as u64 {
+        return HTTPStatus(413).into();
+    }
+    if !header(request, "content-type").is_some_and(|content_type| {
+        content_type
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    }) {
+        return HTTPStatus::UNSUPPORTED_MEDIA_TYPE.into();
+    }
+    request.as_mut().set_request_body_in_single_buf(1);
+    let raw: *mut ngx_http_request_t = request.into();
+    let result = unsafe { ngx_http_read_client_request_body(raw, Some(body_ready)) };
+    if result >= 300 {
+        return Status(result);
+    }
+    unsafe {
+        ngx_http_finalize_request(raw, Status::NGX_DONE.into());
+    }
+    Status::NGX_DONE
+}
+
+unsafe extern "C" fn body_ready(raw: *mut ngx_http_request_t) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        queue_verification(raw)
+    }));
+    if !matches!(result, Ok(true)) {
+        unsafe {
+            ngx_http_finalize_request(raw, Status::from(HTTPStatus::SERVICE_UNAVAILABLE).into());
+        }
+    }
+}
+
+/// Called only on the NGINX event thread, after the body has been read.
+unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
+    let request = unsafe { http::Request::from_ngx_http_request(raw) };
+    let user_agent = request
+        .user_agent()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    WORKER.with(|worker| {
+        let worker = worker.borrow();
+        let Some(worker) = worker.as_ref() else {
+            return false;
+        };
+        let maximum = worker.runtime.config().max_verify_body_bytes;
+        let body = unsafe { (*raw).request_body };
+        if body.is_null() || unsafe { !(*body).temp_file.is_null() } {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        let mut chain = unsafe { (*body).bufs };
+        while !chain.is_null() {
+            let buffer = unsafe { (*chain).buf };
+            if buffer.is_null() {
+                return false;
+            }
+            let start = unsafe { (*buffer).pos };
+            let end = unsafe { (*buffer).last };
+            if start.is_null()
+                || end.is_null()
+                || end < start
+                || unsafe { (*buffer).in_file() != 0 }
+            {
+                return false;
+            }
+            let len = unsafe { end.offset_from(start) as usize };
+            if bytes.len().saturating_add(len) > maximum {
+                return false;
+            }
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(start, len) });
+            chain = unsafe { (*chain).next };
+        }
+        let Ok(body) = serde_json::from_slice::<VerifyBody>(&bytes) else {
+            return false;
+        };
+        if body.points.is_empty() || body.points.len() > 16 {
+            return false;
+        }
+        let job = Box::new(VerifyJob {
+            request: raw,
+            verifier: worker.runtime.verifier(),
+            body,
+            user_agent,
+            cookie_name: worker.runtime.config().cookie_name.clone(),
+            result: None,
+        });
+        let task = unsafe { ngx_thread_task_alloc((*raw).pool, 0) };
+        if task.is_null() {
+            return false;
+        }
+        let job = Box::into_raw(job);
+        unsafe {
+            (*task).ctx = job.cast();
+            (*task).handler = Some(verify_in_background);
+            (*task).event.data = job.cast();
+            (*task).event.handler = Some(verification_done);
+            (*task).event.log = (*(*raw).connection).log;
+            if ngx_thread_task_post(worker.verification_pool, task) != 0 {
+                drop(Box::from_raw(job));
+                return false;
+            }
+            let main = (*raw).main;
+            (*main).set_blocked((*main).blocked() + 1);
+            (*raw).set_aio(1);
+        }
+        true
+    })
+}
+
+unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) {
+    let job = unsafe { &mut *data.cast::<VerifyJob>() };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    job.result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.verifier
+            .verify(
+                &job.body.ticket,
+                &job.user_agent,
+                &job.body.points,
+                &job.body.solution,
+                now,
+            )
+            .ok()
+    }))
+    .ok()
+    .flatten();
+}
+
+unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
+    let job = unsafe { Box::from_raw((*event).data.cast::<VerifyJob>()) };
+    let raw = job.request;
+    unsafe {
+        let main = (*raw).main;
+        (*main).set_blocked((*main).blocked().saturating_sub(1));
+        (*raw).set_aio(0);
+        if (*raw).done() != 0 || (*main).terminated() != 0 {
+            let connection = (*raw).connection;
+            if let Some(handler) = (*(*connection).write).handler {
+                handler((*connection).write);
+            }
+            return;
+        }
+    }
+    let request = unsafe { http::Request::from_ngx_http_request(raw) };
+    let browser_ok = job.result.is_some()
+        && job.body.browser_signals.as_ref().is_some_and(|signals| {
+            WORKER.with(|worker| {
+                worker.borrow().as_ref().is_some_and(|worker| {
+                    match worker.runtime.evaluate_browser_signals(
+                        &job.user_agent,
+                        signals.webdriver,
+                        signals.languages,
+                    ) {
+                        Ok(decision) => {
+                            eprintln!(
+                                "botfilter browser signals: webdriver={} languages={} decision={} ",
+                                signals.webdriver, signals.languages, decision.reason
+                            );
+                            decision.action == Action::Allow
+                        }
+                        Err(error) => {
+                            eprintln!("botfilter browser policy error: {error:#}");
+                            false
+                        }
+                    }
+                })
+            })
+        });
+    if let Some(session) = job.result.as_ref().filter(|_| browser_ok) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let result = WORKER.with(|worker| {
+            worker
+                .borrow()
+                .as_ref()
+                .map_or(replay::Result::Full, |worker| unsafe {
+                    replay::consume(
+                        worker.replay_zone,
+                        &job.body.ticket,
+                        now,
+                        worker.runtime.config().challenge_ttl_seconds,
+                    )
+                })
+        });
+        match result {
+            replay::Result::Accepted => {}
+            replay::Result::Reused => {
+                respond(
+                    request,
+                    HTTPStatus::FORBIDDEN,
+                    "application/json",
+                    br#"{"ok":false}"#,
+                );
+                return;
+            }
+            replay::Result::Full => {
+                respond(
+                    request,
+                    HTTPStatus::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    br#"{"ok":false}"#,
+                );
+                return;
+            }
+        }
+        let cookie = format!(
+            "{}={}; Path=/; Secure; HttpOnly; SameSite=Lax",
+            job.cookie_name, session
+        );
+        if request.add_header_out("Set-Cookie", &cookie).is_none() {
+            unsafe {
+                ngx_http_finalize_request(raw, Status::NGX_ERROR.into());
+            }
+            return;
+        }
+        respond(
+            request,
+            HTTPStatus::OK,
+            "application/json",
+            br#"{"ok":true}"#,
+        );
+    } else {
+        respond(
+            request,
+            HTTPStatus::FORBIDDEN,
+            "application/json",
+            br#"{"ok":false}"#,
+        );
+    }
+}
+
+fn header<'a>(request: &'a http::Request, name: &str) -> Option<&'a str> {
+    request.headers_in_iterator().find_map(|(key, value)| {
+        if key.to_str().ok()?.eq_ignore_ascii_case(name) {
+            value.to_str().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn respond(
+    request: &mut http::Request,
+    status: HTTPStatus,
+    content_type: &str,
+    body: &[u8],
+) -> Status {
+    request.set_status(status);
+    request.set_content_length_n(body.len());
+    let pool = request.pool();
+    request.as_mut().headers_out.content_type =
+        unsafe { ngx_str_t::from_str(pool.as_ptr(), content_type) };
+    if request
+        .add_header_out("Cache-Control", "no-store")
+        .is_none()
+    {
+        return Status::NGX_ERROR;
+    }
+    let header_status = request.send_header();
+    if header_status == Status::NGX_ERROR || request.header_only() {
+        unsafe { ngx_http_finalize_request(request.into(), header_status.into()) };
+        return Status::NGX_DONE;
+    }
+    let Some(mut buf) = pool.create_buffer(body.len()) else {
+        return Status::NGX_ERROR;
+    };
+    unsafe {
+        let raw = buf.as_ngx_buf_mut();
+        ptr::copy_nonoverlapping(body.as_ptr(), (*raw).pos, body.len());
+        (*raw).last = (*raw).pos.add(body.len());
+        (*raw).set_last_buf(1);
+        let mut chain = ngx::ffi::ngx_chain_t {
+            buf: raw,
+            next: ptr::null_mut(),
+        };
+        let result = request.output_filter(&mut chain);
+        ngx_http_finalize_request(request.into(), result.into());
+    }
+    Status::NGX_DONE
+}

@@ -4,8 +4,13 @@ local monitored_asns = { [64500] = true }
 local monitored_countries = { ["ZZ"] = true }
 
 return function(request)
+    if request.stage == "verification" then
+        -- webdriver and languages are client-reported hints, not proof.
+        return { action = "allow", reason = "verification_signals" }
+    end
     local score = 0
     if request.client_hint == "mismatch" then score = score + 2 end
+    if request.http_headers == "mismatch" then score = score + 2 end
     if request.asn and monitored_asns[request.asn] then score = score + 1 end
     if request.country and monitored_countries[request.country] then score = score + 1 end
     if score >= 2 then return { action = "challenge", reason = "risk_score" } end

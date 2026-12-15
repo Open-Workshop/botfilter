@@ -8,6 +8,10 @@ license = "MPL-2.0"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[[example]]
+name = "test_ticket_points"
+path = "tests/support/test_ticket_points.rs"
+
 [features]
 default = []
 nginx-module = ["dep:ngx"]

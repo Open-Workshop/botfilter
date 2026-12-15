@@ -1,0 +1,186 @@
+"""Local smoke test; BOTFILTER_NGINX and BOTFILTER_MODULE select matching builds."""
+import json
+import concurrent.futures
+import os
+import pathlib
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+root = pathlib.Path(__file__).resolve().parents[1]
+nginx = pathlib.Path(os.environ["BOTFILTER_NGINX"]).resolve()
+module = pathlib.Path(os.environ["BOTFILTER_MODULE"]).resolve()
+helper = pathlib.Path(os.environ["BOTFILTER_TEST_HELPER"]).resolve()
+
+with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
+    temp = pathlib.Path(temp)
+    (temp / "logs").mkdir()
+    (temp / "secret").write_bytes(os.urandom(32))
+    policy = (root / "examples/policy.lua").read_text().replace(
+        'return { action = "allow", reason = "verification_signals" }',
+        'if request.webdriver then return { action = "deny", reason = "webdriver" } end return { action = "allow", reason = "verification_signals" }',
+    )
+    (temp / "policy.lua").write_text(policy)
+    source = (root / "examples/botfilter.toml").read_text()
+    for old, new in {
+        "policy.lua": temp / "policy.lua",
+        "../templates/challenge.html": root / "templates/challenge.html",
+        "../templates/denied.html": root / "templates/denied.html",
+        "../assets/challenge.js": root / "assets/challenge.js",
+        "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb",
+        "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb",
+        "secret.key": temp / "secret",
+    }.items():
+        source = source.replace(f'"{old}"', json.dumps(str(new)))
+    (temp / "botfilter.toml").write_text(source)
+    (temp / "apis").write_text("ok")
+    (temp / "mod").mkdir()
+    (temp / "mod/1").write_text("ok")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    master = os.environ.get("BOTFILTER_TEST_MASTER") == "1"
+    config = f'''
+load_module "{module}";
+daemon off;
+master_process {"on" if master else "off"};
+worker_processes 2;
+error_log stderr notice;
+pid "{temp}/nginx.pid";
+thread_pool botfilter threads=2 max_queue=32;
+events {{ worker_connections 128; }}
+http {{
+    access_log off;
+    client_body_buffer_size 16k;
+    botfilter_config "{temp}/botfilter.toml";
+    server {{ listen 127.0.0.1:{port}; root "{temp}"; }}
+}}
+'''
+    (temp / "nginx.conf").write_text(config)
+    missing = config.replace(f'    botfilter_config "{temp}/botfilter.toml";\n', '')
+    (temp / "missing.conf").write_text(missing)
+    check = subprocess.run([str(nginx), "-t", "-p", str(temp), "-c", str(temp / "missing.conf")], capture_output=True)
+    assert check.returncode != 0, "nginx accepted a missing botfilter_config"
+    (temp / "bad.toml").write_text(source.replace(str(temp / "secret"), str(temp / "missing-secret")))
+    bad = config.replace(str(temp / "botfilter.toml"), str(temp / "bad.toml"))
+    (temp / "bad.conf").write_text(bad)
+    check = subprocess.run([str(nginx), "-t", "-p", str(temp), "-c", str(temp / "bad.conf")], capture_output=True)
+    assert check.returncode != 0, "nginx accepted a missing token secret"
+    (temp / "no-pool.conf").write_text(config.replace("thread_pool botfilter threads=2 max_queue=32;", ""))
+    check = subprocess.run([str(nginx), "-t", "-p", str(temp), "-c", str(temp / "no-pool.conf")], capture_output=True)
+    assert check.returncode != 0, "nginx accepted a missing verification thread pool"
+    process = subprocess.Popen([str(nginx), "-p", str(temp), "-c", str(temp / "nginx.conf")], stderr=subprocess.PIPE)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                with urllib.request.urlopen(base + "/apis", timeout=0.2) as response:
+                    assert response.read() == b"ok"
+                    break
+            except (OSError, urllib.error.URLError):
+                if process.poll() is not None:
+                    raise RuntimeError(process.stderr.read().decode())
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("nginx did not start")
+        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            raise AssertionError("expected a challenge")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+            assert "Проверим, что вы человек" in error.read().decode()
+        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0", "Accept": "*/*", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            raise AssertionError("inconsistent navigation headers were not passed to policy")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        with urllib.request.urlopen(base + "/__botfilter/challenge.js", timeout=2) as response:
+            assert len(response.read()) > 1000
+        ua = "Firefox/140.0"
+        request = urllib.request.Request(base + "/__botfilter/challenge", headers={"User-Agent": ua})
+        for _ in range(100):
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    challenge = json.load(response)
+                    break
+            except urllib.error.HTTPError as error:
+                if error.code != 503: raise
+                time.sleep(0.05)
+        else: raise RuntimeError("CAPTCHA pool did not fill")
+        points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
+        solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
+        def verify(clicks, webdriver=False):
+            payload = json.dumps({"ticket": challenge["ticket"], "points": clicks, "solution": solution, "browser_signals": {"webdriver": webdriver, "languages": 2}}).encode()
+            request = urllib.request.Request(base + "/__botfilter/verify", data=payload, headers={"User-Agent": ua, "Content-Type": "application/json"})
+            return urllib.request.urlopen(request, timeout=5)
+        try:
+            verify([{"x": -1, "y": -1}])
+            raise AssertionError("incorrect CAPTCHA was accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        try:
+            verify(points, webdriver=True)
+            raise AssertionError("Lua did not reject the configured automation signal")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        def valid_attempt(_):
+            try:
+                with verify(points) as response:
+                    assert json.load(response)["ok"]
+                    return response.headers["Set-Cookie"]
+            except urllib.error.HTTPError as error:
+                return error.code
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            attempts = list(executor.map(valid_attempt, range(16)))
+        cookies = [value for value in attempts if isinstance(value, str)]
+        assert len(cookies) == 1, attempts
+        assert all(isinstance(value, str) or value in (403, 503) for value in attempts), attempts
+        cookie = cookies[0]
+        assert "HttpOnly" in cookie and "Secure" in cookie
+        try:
+            verify(points)
+            raise AssertionError("the same solved challenge was accepted twice")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        if master:
+            process.send_signal(signal.SIGHUP)
+            time.sleep(0.3)
+            try:
+                verify(points)
+                raise AssertionError("reload forgot a solved challenge")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403
+        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": ua, "Sec-CH-UA": '"Chromium";v="140"', "Cookie": cookie.split(';', 1)[0]})
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert response.read() == b"ok"
+        def incorrect_attempt(_):
+            try:
+                verify([{"x": -1, "y": -1}])
+                return "unexpected-success"
+            except urllib.error.HTTPError as error:
+                return error.code
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            results = list(executor.map(incorrect_attempt, range(64)))
+        assert all(result in (403, 503) for result in results), results
+        raw_body = json.dumps({"ticket": challenge["ticket"], "points": points, "solution": solution}).encode()
+        for _ in range(25):
+            with socket.create_connection(("127.0.0.1", port), timeout=1) as sock:
+                sock.sendall((f"POST /__botfilter/verify HTTP/1.1\r\nHost: localhost\r\nUser-Agent: {ua}\r\nContent-Type: application/json\r\nContent-Length: {len(raw_body)}\r\n\r\n").encode() + raw_body)
+        time.sleep(0.1)
+        with urllib.request.urlopen(base + "/apis", timeout=2) as response:
+            assert response.read() == b"ok"
+        print("NGINX module serves and verifies the challenge and permits the resulting session")
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise RuntimeError("nginx did not shut down: " + process.stderr.read().decode())

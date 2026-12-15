@@ -18,6 +18,15 @@ pub struct CaptchaPool {
 }
 
 impl CaptchaPool {
+    pub fn validate(labels: &[String]) -> anyhow::Result<()> {
+        let symbols = click::Symbols::Text {
+            labels: labels.to_vec(),
+            fonts: vec![click::Font::bundled()?],
+        };
+        click::Captcha::new(click::Options::default(), symbols)?;
+        Ok(())
+    }
+
     /// Create after the NGINX worker has forked, never in the master process.
     pub fn start(capacity: usize, workers: usize, labels: Vec<String>) -> anyhow::Result<Self> {
         ensure!(

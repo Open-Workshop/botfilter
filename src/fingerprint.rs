@@ -25,6 +25,34 @@ pub struct Fingerprint {
     pub client_hint: HintMatch,
 }
 
+/// A limited consistency signal from HTTP headers. It is not a TLS fingerprint.
+pub fn assess_http(
+    accept: Option<&str>,
+    fetch_mode: Option<&str>,
+    fetch_site: Option<&str>,
+) -> HintMatch {
+    let (Some(accept), Some(mode), Some(site)) = (accept, fetch_mode, fetch_site) else {
+        return HintMatch::Unknown;
+    };
+    let valid_site = matches!(site, "same-origin" | "same-site" | "cross-site" | "none");
+    let valid_mode = matches!(
+        mode,
+        "navigate" | "cors" | "no-cors" | "same-origin" | "websocket"
+    );
+    if !valid_site || !valid_mode {
+        return HintMatch::Unknown;
+    }
+    if mode == "navigate"
+        && !accept.to_ascii_lowercase().contains("text/html")
+        && !accept
+            .to_ascii_lowercase()
+            .contains("application/xhtml+xml")
+    {
+        return HintMatch::Mismatch;
+    }
+    HintMatch::Match
+}
+
 /// Compares the claimed browser with an explicitly supplied browser-brand hint.
 /// This is only evidence about HTTP headers, not a TLS or HTTP/2 fingerprint.
 pub fn assess(user_agent: &str, sec_ch_ua: Option<&str>) -> Fingerprint {
@@ -89,6 +117,31 @@ mod tests {
                 Some("\"Privacy Browser\";v=\"1\"")
             )
             .client_hint,
+            HintMatch::Unknown
+        );
+    }
+
+    #[test]
+    fn checks_http_header_consistency_without_inventing_missing_evidence() {
+        assert_eq!(assess_http(Some("*/*"), None, None), HintMatch::Unknown);
+        assert_eq!(
+            assess_http(Some("*/*"), Some("navigate"), Some("none")),
+            HintMatch::Mismatch
+        );
+        assert_eq!(
+            assess_http(
+                Some("text/html,application/xhtml+xml"),
+                Some("navigate"),
+                Some("none")
+            ),
+            HintMatch::Match
+        );
+        assert_eq!(
+            assess_http(Some("application/json"), Some("cors"), Some("same-origin")),
+            HintMatch::Match
+        );
+        assert_eq!(
+            assess_http(Some("*/*"), Some("future-mode"), Some("none")),
             HintMatch::Unknown
         );
     }

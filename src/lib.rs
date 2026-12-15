@@ -5,6 +5,10 @@ pub mod config;
 pub mod crawler;
 pub mod fingerprint;
 pub mod geo;
+#[cfg(feature = "nginx-module")]
+mod nginx;
 pub mod policy;
+#[cfg(feature = "nginx-module")]
+mod replay;
 pub mod runtime;
 pub mod token;

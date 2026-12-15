@@ -36,6 +36,7 @@ pub struct Request<'a> {
     pub user_agent: &'a str,
     pub http_version: &'a str,
     pub fingerprint: Fingerprint,
+    pub http_headers: HintMatch,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
     pub crawler: CrawlerStatus,
@@ -111,11 +112,20 @@ impl Policy {
         }
         self.ticks.set(0);
         let input = self.lua.create_table()?;
+        input.set("stage", "request")?;
         input.set("ip", request.ip.to_string())?;
         input.set("path", request.path)?;
         input.set("method", request.method)?;
         input.set("user_agent", request.user_agent)?;
         input.set("http_version", request.http_version)?;
+        input.set(
+            "http_headers",
+            match request.http_headers {
+                HintMatch::Match => "match",
+                HintMatch::Mismatch => "mismatch",
+                HintMatch::Unknown => "unknown",
+            },
+        )?;
         input.set("country", request.country)?;
         input.set("asn", request.asn)?;
         input.set(
@@ -135,6 +145,25 @@ impl Policy {
                 HintMatch::Unknown => "unknown",
             },
         )?;
+        self.call(input)
+    }
+
+    pub fn decide_browser(
+        &self,
+        user_agent: &str,
+        webdriver: bool,
+        languages: u32,
+    ) -> mlua::Result<Decision> {
+        self.ticks.set(0);
+        let input = self.lua.create_table()?;
+        input.set("stage", "verification")?;
+        input.set("user_agent", user_agent)?;
+        input.set("webdriver", webdriver)?;
+        input.set("languages", languages)?;
+        self.call(input)
+    }
+
+    fn call(&self, input: Table) -> mlua::Result<Decision> {
         let function: Function = self.lua.registry_value(&self.function)?;
         let result: Table = function.call(input)?;
         let action: String = result.get("action")?;
@@ -205,6 +234,7 @@ mod tests {
             user_agent: ua,
             http_version: "HTTP/2",
             fingerprint: crate::fingerprint::assess(ua, None),
+            http_headers: HintMatch::Unknown,
             country: Some("RU"),
             asn: Some(64500),
             crawler,
@@ -286,6 +316,20 @@ mod tests {
                 .decide(&request("browser", "/", CrawlerStatus::NotClaimed))
                 .unwrap(),
             decision(Action::Challenge, "network")
+        );
+    }
+
+    #[test]
+    fn lua_can_evaluate_browser_signals_after_challenge() {
+        let script = "return function(r) if r.stage == 'verification' and r.webdriver then return {action='deny', reason='automation'} end return {action='allow', reason='ok'} end";
+        let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
+        assert_eq!(
+            policy.decide_browser("browser", true, 2).unwrap().action,
+            Action::Deny
+        );
+        assert_eq!(
+            policy.decide_browser("browser", false, 2).unwrap().action,
+            Action::Allow
         );
     }
 

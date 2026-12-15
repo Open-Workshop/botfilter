@@ -1,5 +1,6 @@
 import { solve } from './altcha.js';
 
+const endpoint = new URL('.', document.currentScript.src);
 const status = document.getElementById('status');
 const image = document.getElementById('captcha-image');
 const frame = document.getElementById('captcha-frame');
@@ -36,7 +37,7 @@ button.addEventListener('click', async () => {
   button.disabled = true;
   show('Проверяем ответ…');
   try {
-    const response = await fetch('/__botfilter/verify', {
+    const response = await fetch(new URL('verify', endpoint), {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket, points: choices, solution,
@@ -50,7 +51,7 @@ button.addEventListener('click', async () => {
 
 async function prepare() {
   try {
-    const response = await fetch('/__botfilter/challenge', { credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetch(new URL('challenge', endpoint), { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error('Не удалось получить задание. Обновите страницу.');
     const challenge = await response.json();
     ticket = challenge.ticket;

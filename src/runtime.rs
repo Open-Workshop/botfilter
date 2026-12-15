@@ -1,6 +1,6 @@
 //! Preloaded worker state. Construct after the NGINX worker has forked.
 
-use std::{fs, net::IpAddr, path::Path};
+use std::{fs, net::IpAddr, path::Path, sync::Arc};
 
 use anyhow::{Context, ensure};
 use caprs::Point;
@@ -23,6 +23,9 @@ pub struct Incoming<'a> {
     pub user_agent: &'a str,
     pub http_version: &'a str,
     pub client_hint: Option<&'a str>,
+    pub accept: Option<&'a str>,
+    pub fetch_mode: Option<&'a str>,
+    pub fetch_site: Option<&'a str>,
     pub session: Option<&'a str>,
     pub now: u64,
 }
@@ -44,15 +47,55 @@ pub struct Runtime {
     geo: GeoDb,
     crawlers: CrawlerVerifier,
     captchas: CaptchaPool,
-    tokens: Tokens,
+    tokens: Arc<Tokens>,
 }
 
 impl Runtime {
+    /// Validate files and policy while checking NGINX configuration, without
+    /// starting worker threads in the master process.
+    pub fn validate(path: &Path) -> anyhow::Result<()> {
+        let config = Config::load(path)?;
+        let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
+        Policy::new(
+            &policy_source,
+            config.lua_memory_bytes,
+            config.lua_instruction_limit,
+            config.api_prefixes.clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
+        let html =
+            fs::read_to_string(&config.challenge_template).context("read challenge template")?;
+        ensure!(
+            html.contains("{{BOTFILTER_PREFIX}}"),
+            "challenge template must contain {{BOTFILTER_PREFIX}}"
+        );
+        ensure!(
+            !fs::read(&config.denied_template)?.is_empty(),
+            "denial template is empty"
+        );
+        ensure!(
+            !fs::read(&config.browser_script)?.is_empty(),
+            "browser script is empty"
+        );
+        ensure!(
+            fs::read(&config.secret_file)?.len() == 32,
+            "token secret must contain exactly 32 bytes"
+        );
+        GeoDb::open(&config.country_database, &config.asn_database)?;
+        CaptchaPool::validate(&config.captcha_labels)?;
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let config = Config::load(path)?;
         let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
         let challenge_html =
             fs::read_to_string(&config.challenge_template).context("read challenge template")?;
+        ensure!(
+            challenge_html.contains("{{BOTFILTER_PREFIX}}"),
+            "challenge template must contain {{BOTFILTER_PREFIX}}"
+        );
+        let challenge_html = challenge_html.replace("{{BOTFILTER_PREFIX}}", &config.route_prefix);
         let denied_html =
             fs::read_to_string(&config.denied_template).context("read denial template")?;
         let browser_script = fs::read(&config.browser_script).context("read browser script")?;
@@ -94,7 +137,7 @@ impl Runtime {
             geo,
             crawlers,
             captchas,
-            tokens,
+            tokens: Arc::new(tokens),
         })
     }
 
@@ -147,6 +190,11 @@ impl Runtime {
             user_agent: incoming.user_agent,
             http_version: incoming.http_version,
             fingerprint: fingerprint::assess(incoming.user_agent, incoming.client_hint),
+            http_headers: fingerprint::assess_http(
+                incoming.accept,
+                incoming.fetch_mode,
+                incoming.fetch_site,
+            ),
             country: geo.country,
             asn: geo.asn,
             crawler,
@@ -155,6 +203,25 @@ impl Runtime {
         self.policy
             .decide(&request)
             .map_err(|error| anyhow::anyhow!("Lua policy evaluation: {error}"))
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn verifier(&self) -> Arc<Tokens> {
+        self.tokens.clone()
+    }
+
+    pub fn evaluate_browser_signals(
+        &self,
+        user_agent: &str,
+        webdriver: bool,
+        languages: u32,
+    ) -> anyhow::Result<Decision> {
+        self.policy
+            .decide_browser(user_agent, webdriver, languages)
+            .map_err(|error| anyhow::anyhow!("Lua browser policy: {error}"))
     }
 
     pub fn challenge(
@@ -239,6 +306,9 @@ mod tests {
             user_agent: "Firefox/140.0",
             http_version: "HTTP/2",
             client_hint: Some("\"Chromium\";v=\"140\""),
+            accept: None,
+            fetch_mode: None,
+            fetch_site: None,
             session: None,
             now,
         };

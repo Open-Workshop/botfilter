@@ -15,6 +15,13 @@ pub struct Config {
     pub challenge_template: PathBuf,
     pub denied_template: PathBuf,
     pub browser_script: PathBuf,
+    pub route_prefix: String,
+    pub cookie_name: String,
+    pub verification_thread_pool: String,
+    pub max_verify_body_bytes: usize,
+    pub replay_zone_name: String,
+    pub replay_zone_bytes: usize,
+    pub replay_slots: usize,
     pub country_database: PathBuf,
     pub asn_database: PathBuf,
     pub secret_file: PathBuf,
@@ -55,6 +62,53 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.route_prefix.starts_with('/')
+                && !self.route_prefix.ends_with('/')
+                && self
+                    .route_prefix
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-'))
+                && !self.route_prefix.contains("//"),
+            "invalid route_prefix"
+        );
+        ensure!(
+            !self.cookie_name.is_empty()
+                && self
+                    .cookie_name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+            "invalid cookie_name"
+        );
+        ensure!(
+            !self.verification_thread_pool.is_empty()
+                && self
+                    .verification_thread_pool
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+            "invalid verification_thread_pool"
+        );
+        ensure!(
+            (1024..=1_048_576).contains(&self.max_verify_body_bytes),
+            "invalid maximum verification body size"
+        );
+        ensure!(
+            !self.replay_zone_name.is_empty()
+                && self
+                    .replay_zone_name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+            "invalid replay_zone_name"
+        );
+        ensure!(
+            (256..=1_000_000).contains(&self.replay_slots),
+            "invalid replay slot count"
+        );
+        ensure!(
+            self.replay_zone_bytes >= self.replay_slots.saturating_mul(64).saturating_add(65536)
+                && self.replay_zone_bytes <= 134_217_728,
+            "invalid replay shared-memory size"
+        );
         ensure!(
             (1..=1024).contains(&self.captcha_pool_size),
             "captcha_pool_size must be 1..=1024"
