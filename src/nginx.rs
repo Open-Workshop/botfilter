@@ -415,12 +415,21 @@ fn handle(request: &mut http::Request) -> Status {
                     }
                     respond(request, HTTPStatus(302), "text/plain", b"Redirecting")
                 }
-                Action::Challenge if runtime.config().node_mode == NodeMode::Validator => respond(
-                    request,
-                    HTTPStatus::FORBIDDEN,
-                    "text/html; charset=utf-8",
-                    runtime.denied_html.as_bytes(),
-                ),
+                Action::Challenge if runtime.config().node_mode == NodeMode::Validator => {
+                    // A redirect cannot safely replay an upload or another state-changing
+                    // request. Give an integrating client a validation URL and let it
+                    // explicitly repeat the original request once the session exists.
+                    let original_uri = request.unparsed_uri().to_str().unwrap_or("");
+                    let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now)
+                    else {
+                        return HTTPStatus::BAD_REQUEST.into();
+                    };
+                    let body = serde_json::json!({
+                        "error": "validation_required",
+                        "challenge_url": location,
+                    });
+                    respond(request, HTTPStatus(428), "application/json", body.to_string().as_bytes())
+                }
                 Action::Challenge => respond(
                     request,
                     HTTPStatus::FORBIDDEN,

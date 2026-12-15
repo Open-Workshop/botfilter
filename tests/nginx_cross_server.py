@@ -102,6 +102,17 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
         with open_url(location) as response: assert "Проверим, что вы человек" in response.read().decode()
+        try:
+            open_url(storage + "/mod/1?download=1", data=b"upload", headers=suspicious)
+            raise AssertionError("unsafe request bypassed required validation")
+        except urllib.error.HTTPError as error:
+            assert error.code == 428
+            validation = json.load(error)
+            assert validation["error"] == "validation_required"
+            assert validation["challenge_url"].startswith(issuer + "/__botfilter/page?")
+            assert error.headers["Cache-Control"] == "no-store"
+        with open_url(validation["challenge_url"]) as response:
+            assert "Проверим, что вы человек" in response.read().decode()
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
         for _ in range(100):
