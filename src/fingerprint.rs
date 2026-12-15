@@ -43,14 +43,19 @@ pub fn assess_http(
         return HintMatch::Unknown;
     }
     if mode == "navigate"
-        && !accept.to_ascii_lowercase().contains("text/html")
-        && !accept
-            .to_ascii_lowercase()
-            .contains("application/xhtml+xml")
+        && !contains_ascii(accept, b"text/html")
+        && !contains_ascii(accept, b"application/xhtml+xml")
     {
         return HintMatch::Mismatch;
     }
     HintMatch::Match
+}
+
+fn contains_ascii(value: &str, needle: &[u8]) -> bool {
+    value
+        .as_bytes()
+        .windows(needle.len())
+        .any(|part| part.eq_ignore_ascii_case(needle))
 }
 
 /// Compares the claimed browser with an explicitly supplied browser-brand hint.

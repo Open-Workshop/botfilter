@@ -3,6 +3,7 @@ import json
 import concurrent.futures
 import os
 import pathlib
+import re
 import signal
 import socket
 import subprocess
@@ -26,6 +27,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     )
     (temp / "policy.lua").write_text(policy)
     source = (root / "examples/botfilter.toml").read_text()
+    source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": temp / "policy.lua",
         "../templates/challenge.html": root / "templates/challenge.html",

@@ -50,3 +50,16 @@ name = "yandex"
 user_agent_token = "YandexBot"
 dns_suffixes = ["yandex.ru", "yandex.net", "yandex.com"]
 networks = []
+
+[[crawlers.rules]]
+name = "duckduckgo"
+user_agent_token = "DuckDuckBot"
+dns_suffixes = []
+networks = []
+feed = { url = "https://duckduckgo.com/duckduckbot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "yahoo"
+user_agent_token = "Slurp"
+dns_suffixes = ["crawl.yahoo.net"]
+networks = []

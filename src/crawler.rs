@@ -25,7 +25,12 @@ use ipnet::IpNet;
 use lru::LruCache;
 use serde::Deserialize;
 
-use crate::policy::CrawlerStatus;
+pub use crate::crawler_feed::FeedConfig;
+use crate::{
+    crawler_feed::{FeedHandle, Snapshot},
+    policy::CrawlerStatus,
+};
+use arc_swap::ArcSwapOption;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +41,7 @@ pub struct CrawlerRule {
     pub dns_suffixes: Vec<String>,
     /// Provider-published networks. Refresh and provenance are operator duties.
     pub networks: Vec<IpNet>,
+    pub feed: Option<FeedConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -61,6 +67,7 @@ struct Entry {
     status: CrawlerStatus,
     expires: Instant,
     generation: u64,
+    feed_revision: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +84,8 @@ pub struct CrawlerVerifier {
     queue: Sender<Job>,
     sequence: AtomicU64,
     retry: Duration,
+    _feeds: Vec<FeedHandle>,
+    snapshots: Arc<Vec<Option<Arc<ArcSwapOption<Snapshot>>>>>,
 }
 
 impl CrawlerConfig {
@@ -105,6 +114,11 @@ impl CrawlerConfig {
             (1..=60_000).contains(&self.dns_timeout_ms),
             "invalid crawler DNS timeout"
         );
+        ensure!(self.rules.len() <= 32, "too many crawler rules");
+        ensure!(
+            self.rules.iter().filter(|rule| rule.feed.is_some()).count() <= 8,
+            "too many crawler feeds"
+        );
         for rule in &self.rules {
             ensure!(
                 !rule.name.is_empty() && !rule.user_agent_token.is_empty(),
@@ -118,6 +132,13 @@ impl CrawlerConfig {
                         .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')),
                 "invalid crawler DNS suffix"
             );
+            ensure!(
+                !rule.dns_suffixes.is_empty() || !rule.networks.is_empty() || rule.feed.is_some(),
+                "crawler needs at least one verification source"
+            );
+            if let Some(feed) = &rule.feed {
+                feed.validate()?;
+            }
         }
         Ok(())
     }
@@ -128,6 +149,18 @@ impl CrawlerVerifier {
     pub fn start(config: CrawlerConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let rules = Arc::new(config.rules);
+        let mut handles = Vec::new();
+        let mut snapshots = Vec::new();
+        for rule in rules.iter() {
+            if let Some(feed) = &rule.feed {
+                let handle = FeedHandle::start(feed.clone())?;
+                snapshots.push(Some(handle.snapshot.clone()));
+                handles.push(handle);
+            } else {
+                snapshots.push(None);
+            }
+        }
+        let snapshots = Arc::new(snapshots);
         let cache = Arc::new(Mutex::new(LruCache::new(
             NonZeroUsize::new(config.cache_capacity).unwrap(),
         )));
@@ -136,13 +169,22 @@ impl CrawlerVerifier {
             let receiver = receiver.clone();
             let cache = cache.clone();
             let rules = rules.clone();
+            let snapshots = snapshots.clone();
             let timeout = Duration::from_millis(config.dns_timeout_ms);
             let success_ttl = Duration::from_secs(config.result_ttl_seconds);
             let retry = Duration::from_secs(config.retry_seconds);
             thread::Builder::new()
                 .name(format!("botfilter-dns-{index}"))
                 .spawn(move || {
-                    dns_worker(receiver, cache, rules, timeout, success_ttl, retry);
+                    dns_worker(
+                        receiver,
+                        cache,
+                        rules,
+                        snapshots,
+                        timeout,
+                        success_ttl,
+                        retry,
+                    );
                 })
                 .context("start crawler DNS worker")?;
         }
@@ -152,6 +194,8 @@ impl CrawlerVerifier {
             queue: sender,
             sequence: AtomicU64::new(0),
             retry: Duration::from_secs(config.retry_seconds),
+            _feeds: handles,
+            snapshots,
         })
     }
 
@@ -168,7 +212,7 @@ impl CrawlerVerifier {
         if rule.networks.iter().any(|net| net.contains(&ip)) {
             return CrawlerStatus::Verified;
         }
-        if rule.dns_suffixes.is_empty() {
+        if rule.dns_suffixes.is_empty() && rule.feed.is_none() {
             return CrawlerStatus::Pending;
         }
         let Ok(mut cache) = self.cache.try_lock() else {
@@ -179,8 +223,12 @@ impl CrawlerVerifier {
             rule: rule_index,
         };
         let now = Instant::now();
+        let feed_revision = self.snapshots[rule_index]
+            .as_ref()
+            .and_then(|feed| feed.load_full())
+            .and_then(|snapshot| snapshot.revision_if_fresh());
         if let Some(entry) = cache.get(&key) {
-            if entry.expires > now {
+            if entry.expires > now && entry.feed_revision == feed_revision {
                 return entry.status;
             }
         }
@@ -192,6 +240,7 @@ impl CrawlerVerifier {
                     status: CrawlerStatus::Pending,
                     expires: now + self.retry,
                     generation,
+                    feed_revision,
                 },
             );
         }
@@ -203,6 +252,7 @@ fn dns_worker(
     receiver: Receiver<Job>,
     cache: Cache,
     rules: Arc<Vec<CrawlerRule>>,
+    snapshots: Arc<Vec<Option<Arc<ArcSwapOption<Snapshot>>>>>,
     timeout: Duration,
     success_ttl: Duration,
     retry: Duration,
@@ -219,18 +269,29 @@ fn dns_worker(
         TokioAsyncResolver::tokio_from_system_conf()
     };
     while let Ok(job) = receiver.recv() {
-        let result = match &resolver {
-            Ok(resolver) => runtime.block_on(async {
+        let rule = &rules[job.key.rule];
+        let snapshot = snapshots[job.key.rule]
+            .as_ref()
+            .and_then(|feed| feed.load_full());
+        let feed_revision = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.revision_if_fresh());
+        let feed_result = snapshot.and_then(|snapshot| snapshot.contains_if_fresh(job.key.ip));
+        let result = match (feed_result, rule.dns_suffixes.is_empty(), &resolver) {
+            (Some(true), _, _) => CrawlerStatus::Verified,
+            (Some(false), true, _) => CrawlerStatus::Impersonated,
+            (_, true, _) => CrawlerStatus::Pending,
+            (_, false, Ok(resolver)) => runtime.block_on(async {
                 tokio::time::timeout(
                     timeout,
-                    verify_dns(resolver, job.key.ip, &rules[job.key.rule].dns_suffixes),
+                    verify_dns(resolver, job.key.ip, &rule.dns_suffixes),
                 )
                 .await
                 .unwrap_or(CrawlerStatus::Pending)
             }),
-            Err(_) => CrawlerStatus::Pending,
+            _ => CrawlerStatus::Pending,
         };
-        let ttl = if result == CrawlerStatus::Pending {
+        let ttl = if result != CrawlerStatus::Verified {
             retry
         } else {
             success_ttl
@@ -246,6 +307,7 @@ fn dns_worker(
                         status: result,
                         expires: Instant::now() + ttl,
                         generation: job.generation,
+                        feed_revision,
                     },
                 );
             }
@@ -349,6 +411,89 @@ mod tests {
     }
 
     #[test]
+    fn reverse_and_forward_dns_must_both_match() {
+        use hickory_resolver::{
+            config::{LookupIpStrategy, NameServerConfigGroup, ResolverConfig, ResolverOpts},
+            proto::{
+                op::{Message, MessageType},
+                rr::{
+                    Name, RData, Record, RecordType,
+                    rdata::{A, PTR},
+                },
+            },
+        };
+        use std::{
+            net::{Ipv4Addr, UdpSocket},
+            time::Duration,
+        };
+
+        fn run(ptr_name: &'static str, forward: Ipv4Addr) -> CrawlerStatus {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            thread::spawn(move || {
+                let mut buffer = [0u8; 2048];
+                while let Ok((len, peer)) = socket.recv_from(&mut buffer) {
+                    let request = Message::from_vec(&buffer[..len]).unwrap();
+                    let query = request.queries()[0].clone();
+                    let mut response = Message::new();
+                    response
+                        .set_id(request.id())
+                        .set_message_type(MessageType::Response)
+                        .set_recursion_desired(true)
+                        .set_recursion_available(true)
+                        .add_query(query.clone());
+                    let data = match query.query_type() {
+                        RecordType::PTR => {
+                            Some(RData::PTR(PTR(Name::from_ascii(ptr_name).unwrap())))
+                        }
+                        RecordType::A => Some(RData::A(A(forward))),
+                        _ => None,
+                    };
+                    if let Some(data) = data {
+                        response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+                    }
+                    socket.send_to(&response.to_vec().unwrap(), peer).unwrap();
+                }
+            });
+            let mut opts = ResolverOpts::default();
+            opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+            opts.attempts = 1;
+            opts.timeout = Duration::from_secs(1);
+            let group =
+                NameServerConfigGroup::from_ips_clear(&["127.0.0.1".parse().unwrap()], port, true);
+            let config = ResolverConfig::from_parts(None, vec![], group);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let resolver = {
+                let _guard = rt.enter();
+                TokioAsyncResolver::tokio(config, opts)
+            };
+            rt.block_on(verify_dns(
+                &resolver,
+                "192.0.2.1".parse().unwrap(),
+                &["googlebot.com".into()],
+            ))
+        }
+        assert_eq!(
+            run("crawl.googlebot.com.", "192.0.2.1".parse().unwrap()),
+            CrawlerStatus::Verified
+        );
+        assert_eq!(
+            run("crawl.googlebot.com.", "192.0.2.2".parse().unwrap()),
+            CrawlerStatus::Impersonated
+        );
+        assert_eq!(
+            run("evilgooglebot.com.", "192.0.2.1".parse().unwrap()),
+            CrawlerStatus::Impersonated
+        );
+    }
+
+    #[test]
     fn only_a_claimed_bot_gets_pending_and_known_networks_are_verified() {
         let config = CrawlerConfig {
             rules: vec![CrawlerRule {
@@ -356,6 +501,7 @@ mod tests {
                 user_agent_token: "ExampleBot/".into(),
                 dns_suffixes: vec![],
                 networks: vec!["192.0.2.0/24".parse().unwrap()],
+                feed: None,
             }],
             workers: 1,
             queue_capacity: 2,
@@ -377,5 +523,91 @@ mod tests {
             verifier.status("192.0.2.4".parse().unwrap(), "browser"),
             CrawlerStatus::NotClaimed
         );
+    }
+
+    #[test]
+    fn claimed_feed_bot_is_allowed_before_background_verification() {
+        let feed = FeedConfig {
+            url: "https://example.test/robots.json".into(),
+            refresh_seconds: 10,
+            max_age_seconds: 60,
+            timeout_ms: 100,
+            max_bytes: 4096,
+            max_entries: 10,
+        };
+        let rules = Arc::new(vec![CrawlerRule {
+            name: "test".into(),
+            user_agent_token: "TestBot".into(),
+            dns_suffixes: vec![],
+            networks: vec![],
+            feed: Some(feed),
+        }]);
+        let snapshot = crate::crawler_feed::fixture(
+            r#"{"prefixes":[{"ipv4Prefix":"192.0.2.0/24"}]}"#,
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        let snapshots = Arc::new(vec![Some(Arc::new(ArcSwapOption::from(Some(snapshot))))]);
+        let cache = Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap())));
+        let (sender, receiver) = bounded(8);
+        let worker_cache = cache.clone();
+        let worker_rules = rules.clone();
+        let worker_snapshots = snapshots.clone();
+        thread::spawn(move || {
+            dns_worker(
+                receiver,
+                worker_cache,
+                worker_rules,
+                worker_snapshots,
+                Duration::from_millis(100),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+            )
+        });
+        let verifier = CrawlerVerifier {
+            rules,
+            cache,
+            queue: sender,
+            sequence: AtomicU64::new(0),
+            retry: Duration::from_secs(2),
+            _feeds: vec![],
+            snapshots,
+        };
+        for (ip, expected) in [
+            ("192.0.2.1", CrawlerStatus::Verified),
+            ("203.0.113.1", CrawlerStatus::Impersonated),
+        ] {
+            let ip = ip.parse().unwrap();
+            assert_eq!(verifier.status(ip, "TestBot"), CrawlerStatus::Pending);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let status = verifier.status(ip, "TestBot");
+                if status == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "verification did not complete: {status:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // A newly published list immediately invalidates previous decisions.
+        let changed = crate::crawler_feed::fixture(
+            r#"{"prefixes":[{"ipv4Prefix":"203.0.113.0/24"}]}"#,
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        verifier.snapshots[0].as_ref().unwrap().store(Some(changed));
+        let ip = "203.0.113.1".parse().unwrap();
+        assert_eq!(verifier.status(ip, "TestBot"), CrawlerStatus::Pending);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while verifier.status(ip, "TestBot") != CrawlerStatus::Verified {
+            assert!(
+                Instant::now() < deadline,
+                "updated crawler list was not applied"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

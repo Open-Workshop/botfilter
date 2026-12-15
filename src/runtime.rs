@@ -272,6 +272,8 @@ mod tests {
         let mut config: toml::Value =
             toml::from_str(&fs::read_to_string(project.join("examples/botfilter.toml")).unwrap())
                 .unwrap();
+        // Keep unit tests independent of external network services.
+        config["crawlers"]["rules"] = toml::Value::Array(Vec::new());
         for (field, path) in [
             ("policy_file", project.join("examples/policy.lua")),
             (
