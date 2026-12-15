@@ -89,7 +89,7 @@ impl Runtime {
             "token secret must contain exactly 32 bytes"
         );
         GeoDb::open(&config.country_database, &config.asn_database)?;
-        CaptchaPool::validate(&config.captcha_labels)?;
+        CaptchaPool::validate(&config.captcha_labels, &config.captcha_layout)?;
         Ok(())
     }
 
@@ -137,6 +137,7 @@ impl Runtime {
                 config.captcha_pool_size,
                 config.captcha_workers,
                 config.captcha_labels.clone(),
+                &config.captcha_layout,
             )?)
         };
         let crawlers = CrawlerVerifier::start(config.crawlers.clone())?;

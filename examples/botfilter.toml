@@ -35,6 +35,14 @@ lua_instruction_limit = 50000
 api_prefixes = ["/api"]
 public_paths = ["/apis"]
 
+[captcha_layout]
+image_size = [300, 220]
+hint_size = [150, 40]
+symbol_count = [6, 7]
+prompt_count = [2, 4]
+symbol_size = [26, 32]
+hint_symbol_size = [22, 28]
+
 [crawlers]
 workers = 2
 queue_capacity = 512

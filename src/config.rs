@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::crawler::CrawlerConfig;
+use crate::{captcha::CaptchaLayout, crawler::CrawlerConfig};
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 
@@ -46,6 +46,7 @@ pub struct Config {
     pub captcha_retry_attempts: u8,
     pub captcha_retry_ms: u64,
     pub captcha_labels: Vec<String>,
+    pub captcha_layout: CaptchaLayout,
     pub altcha_cost: u32,
     pub altcha_key_prefix: String,
     pub challenge_ttl_seconds: u64,
