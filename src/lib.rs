@@ -14,4 +14,5 @@ pub mod policy;
 #[cfg(all(feature = "nginx-module", not(test)))]
 mod replay;
 pub mod runtime;
+pub mod telemetry;
 pub mod token;

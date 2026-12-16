@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     captcha::CaptchaPool,
-    config::{Config, NodeMode, parse_origin},
+    config::{Config, EnforcementMode, NodeMode, parse_origin},
     crawler::CrawlerVerifier,
     fingerprint,
     geo::GeoDb,
@@ -130,7 +130,9 @@ impl Runtime {
             config.api_prefixes.clone(),
         )
         .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
-        let captchas = if config.node_mode == NodeMode::Validator {
+        let captchas = if config.node_mode == NodeMode::Validator
+            || config.enforcement_mode == EnforcementMode::Observe
+        {
             None
         } else {
             Some(CaptchaPool::start(

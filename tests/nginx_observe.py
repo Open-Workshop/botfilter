@@ -1,0 +1,196 @@
+"""Exercise observe and enforce using a real NGINX and an isolated upstream."""
+
+import http.server
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NGINX = pathlib.Path(os.environ["BOTFILTER_NGINX"]).resolve()
+MODULE = pathlib.Path(os.environ["BOTFILTER_MODULE"]).resolve()
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    def handle_request(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"upstream:" + body)
+
+    do_GET = handle_request
+    do_POST = handle_request
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def request(base, path, *, data=None):
+    req = urllib.request.Request(base + path, data=data, headers={"User-Agent": "observation-test"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, error.read()
+
+
+def events(path):
+    if not path.exists():
+        return []
+    result = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            value = json.loads(line)
+            if value.get("event", "").startswith("botfilter."):
+                result.append(value)
+        except (ValueError, AttributeError):
+            continue
+    return result
+
+
+def run_case(temp, upstream_port, role, mode):
+    work = temp / (role + "-" + mode)
+    work.mkdir()
+    (work / "logs").mkdir()
+    (work / "secret").write_bytes(os.urandom(32))
+    (work / "policy.lua").write_text('''return function(request)
+      if request.path == "/deny" then return {action="deny", reason="test_deny"} end
+      if request.path == "/allow" then return {action="allow", reason="test_allow"} end
+      if request.path == "/error" then return {action="invalid", reason="test_error"} end
+      return {action="challenge", reason="test_challenge"}
+    end\n''')
+    source = (ROOT / "examples/botfilter.toml").read_text()
+    source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
+    for old, new in {
+        "policy.lua": work / "policy.lua",
+        "../templates/challenge.html": ROOT / "templates/challenge.html",
+        "../templates/denied.html": ROOT / "templates/denied.html",
+        "../assets/challenge.js": ROOT / "assets/challenge.js",
+        "GeoLite2-Country.mmdb": ROOT / "tests/fixtures/GeoIP2-City-Test.mmdb",
+        "GeoLite2-ASN.mmdb": ROOT / "tests/fixtures/GeoLite2-ASN-Test.mmdb",
+        "secret.key": work / "secret",
+    }.items():
+        source = source.replace(f'"{old}"', json.dumps(str(new)))
+    source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
+    if role == "validator":
+        for old, new in {
+            'node_mode = "standalone"': 'node_mode = "validator"',
+            'public_origin = ""': 'public_origin = "https://storage.example.test"',
+            'issuer_origin = ""': 'issuer_origin = "https://issuer.example.test"',
+            'issuer_route_prefix = ""': 'issuer_route_prefix = "/__botfilter"',
+            'cookie_domain = ""': 'cookie_domain = "example.test"',
+        }.items():
+            source = source.replace(old, new)
+    elif role == "issuer":
+        for old, new in {
+            'node_mode = "standalone"': 'node_mode = "issuer"',
+            'public_origin = ""': 'public_origin = "https://issuer.example.test"',
+            'issuer_origin = ""': 'issuer_origin = "https://issuer.example.test"',
+            'issuer_route_prefix = ""': 'issuer_route_prefix = "/__botfilter"',
+            'allowed_return_origins = []': 'allowed_return_origins = ["https://storage.example.test"]',
+            'cookie_domain = ""': 'cookie_domain = "example.test"',
+        }.items():
+            source = source.replace(old, new)
+    (work / "botfilter.toml").write_text(source)
+    port = free_port()
+    # Observe mode must not need the CAPTCHA verification pool.
+    pool = 'thread_pool botfilter threads=2 max_queue=32;' if mode == "enforce" else ''
+    config = f'''
+load_module "{MODULE}";
+daemon off; master_process on; worker_processes 2;
+error_log "{work}/nginx.error.log" notice; pid "{work}/nginx.pid";
+{pool}
+events {{ worker_connections 128; }}
+http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
+  server {{ listen 127.0.0.1:{port}; location / {{ proxy_pass http://127.0.0.1:{upstream_port}; }} }}
+}}
+'''
+    (work / "nginx.conf").write_text(config)
+    check = subprocess.run([str(NGINX), "-t", "-p", str(work), "-c", str(work / "nginx.conf")], capture_output=True, text=True)
+    assert check.returncode == 0, check.stderr
+    with (work / "stderr.log").open("wb") as stderr:
+        process = subprocess.Popen([str(NGINX), "-p", str(work), "-c", str(work / "nginx.conf")], stderr=stderr)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(150):
+                try:
+                    status, _, _ = request(base, "/apis")
+                    if status == 200:
+                        break
+                except (OSError, urllib.error.URLError):
+                    if process.poll() is not None:
+                        raise RuntimeError("nginx exited while starting")
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("nginx did not start")
+            if mode == "observe":
+                cases = [("/challenge?private=do-not-log", None, "challenge", "test_challenge"),
+                         ("/deny", None, "deny", "test_deny"),
+                         ("/allow", None, "allow", "test_allow"),
+                         ("/error", None, "error", "policy_error"),
+                         ("/upload", b"upload-private-body", "challenge", "test_challenge"),
+                         ("/__botfilter/challenge", None, "challenge", "test_challenge")]
+                for path, data, _, _ in cases:
+                    status, headers, body = request(base, path, data=data)
+                    assert status == 200 and body == b"upstream:" + (data or b""), (path, status, body)
+                    assert "Set-Cookie" not in headers and "Location" not in headers, path
+                log = work / "nginx.error.log"
+                for _ in range(100):
+                    observed = events(log)
+                    if len(observed) >= len(cases) + 1:
+                        break
+                    time.sleep(0.05)
+                assert observed, "observation events did not reach NGINX error log"
+                for path, data, action, reason in cases:
+                    clean_path = path.split("?", 1)[0]
+                    matches = [event for event in observed if event.get("path") == clean_path]
+                    assert any(event.get("would_action") == action and event.get("actual_action") == "allow" and event.get("reason") == reason for event in matches), (path, matches)
+                    if data is not None:
+                        assert any(event.get("method") == "POST" for event in matches), matches
+                assert "do-not-log" not in json.dumps(observed) and "upload-private-body" not in json.dumps(observed)
+            else:
+                status, _, _ = request(base, "/challenge")
+                assert status == 403, status
+                status, _, _ = request(base, "/deny")
+                assert status == 403, status
+                status, headers, _ = request(base, "/allow")
+                assert status == 200 and "Set-Cookie" in headers, (status, headers)
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise RuntimeError("nginx did not stop")
+
+
+with tempfile.TemporaryDirectory(prefix="botfilter-observe-") as temp:
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        run_case(pathlib.Path(temp), upstream.server_port, "standalone", "observe")
+        run_case(pathlib.Path(temp), upstream.server_port, "issuer", "observe")
+        run_case(pathlib.Path(temp), upstream.server_port, "validator", "observe")
+        run_case(pathlib.Path(temp), upstream.server_port, "standalone", "enforce")
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join()
+print("Observation and enforcement verified against real NGINX and an upstream")

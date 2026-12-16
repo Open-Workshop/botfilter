@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     ptr,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ngx::{
@@ -26,10 +26,11 @@ use ngx::{
 use serde::Deserialize;
 
 use crate::{
-    config::{Config, NodeMode},
+    config::{Config, EnforcementMode, NodeMode},
     policy::Action,
     replay,
     runtime::{Incoming, Runtime},
+    telemetry::{Context as ObservationContext, Observation, ObservationSink},
     token::Tokens,
 };
 
@@ -47,6 +48,7 @@ impl Default for MainConf {
 }
 struct Worker {
     runtime: Runtime,
+    observation: Option<ObservationSink>,
     verification_pool: *mut ngx_thread_pool_t,
     replay_zone: *mut ngx_shm_zone_t,
 }
@@ -75,7 +77,9 @@ impl HttpModule for Module {
         let Ok(config) = Config::load(path) else {
             return Status::NGX_ERROR.into();
         };
-        if config.node_mode != NodeMode::Validator {
+        if config.node_mode != NodeMode::Validator
+            && config.enforcement_mode != EnforcementMode::Observe
+        {
             let Some(zone) = (unsafe { replay::configure(cf, &config) }) else {
                 return Status::NGX_ERROR.into();
             };
@@ -142,7 +146,9 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     let Ok(config) = Config::load(path) else {
         return Status::NGX_ERROR.into();
     };
-    if config.node_mode == NodeMode::Validator {
+    if config.node_mode == NodeMode::Validator
+        || config.enforcement_mode == EnforcementMode::Observe
+    {
         return Status::NGX_OK.into();
     }
     let pool_name = &config.verification_thread_pool;
@@ -203,10 +209,27 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     };
     match Runtime::load(path, instance) {
         Ok(runtime) => {
-            if runtime.config().node_mode == NodeMode::Validator {
+            let observation = if runtime.config().enforcement_mode == EnforcementMode::Observe {
+                match ObservationSink::stderr(
+                    runtime.config().telemetry_queue_capacity,
+                    Duration::from_millis(runtime.config().telemetry_flush_interval_ms),
+                ) {
+                    Ok(sink) => Some(sink),
+                    Err(error) => {
+                        eprintln!("botfilter telemetry initialization failed: {error}");
+                        return Status::NGX_ERROR.into();
+                    }
+                }
+            } else {
+                None
+            };
+            if runtime.config().node_mode == NodeMode::Validator
+                || runtime.config().enforcement_mode == EnforcementMode::Observe
+            {
                 WORKER.with(|worker| {
                     *worker.borrow_mut() = Some(Worker {
                         runtime,
+                        observation,
                         verification_pool: ptr::null_mut(),
                         replay_zone: ptr::null_mut(),
                     })
@@ -226,6 +249,7 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
             WORKER.with(|worker| {
                 *worker.borrow_mut() = Some(Worker {
                     runtime,
+                    observation,
                     verification_pool: pool,
                     replay_zone: main.replay_zone,
                 })
@@ -245,9 +269,19 @@ unsafe extern "C" fn exit_process(_: *mut ngx_cycle_t) {
 
 unsafe extern "C" fn access_handler(raw: *mut ngx_http_request_t) -> ngx_int_t {
     let request = unsafe { http::Request::from_ngx_http_request(raw) };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request)))
-        .unwrap_or_else(|_| HTTPStatus::INTERNAL_SERVER_ERROR.into())
-        .into()
+    let observe = WORKER.with(|worker| {
+        worker.borrow().as_ref().is_some_and(|worker| {
+            worker.runtime.config().enforcement_mode == EnforcementMode::Observe
+        })
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request)));
+    if observe {
+        Status::NGX_DECLINED.into()
+    } else {
+        result
+            .unwrap_or_else(|_| HTTPStatus::INTERNAL_SERVER_ERROR.into())
+            .into()
+    }
 }
 
 fn handle(request: &mut http::Request) -> Status {
@@ -268,9 +302,11 @@ fn handle(request: &mut http::Request) -> Status {
         .to_str()
         .unwrap_or("")
         .to_owned();
-    let now = SystemTime::now()
+    let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
+        .unwrap_or_default();
+    let now = elapsed.as_secs();
+    let timestamp_unix_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     WORKER.with(|worker| {
         let worker = worker.borrow();
         let Some(worker) = worker.as_ref() else {
@@ -278,10 +314,13 @@ fn handle(request: &mut http::Request) -> Status {
         };
         let runtime = &worker.runtime;
         let cookie = session_cookie(request, &runtime.config().cookie_name).map(str::to_owned);
-        let route = path
-            .strip_prefix(&runtime.config().route_prefix)
-            .filter(|tail| tail.starts_with('/'))
-            .unwrap_or("");
+        let route = if runtime.config().enforcement_mode == EnforcementMode::Observe {
+            ""
+        } else {
+            path.strip_prefix(&runtime.config().route_prefix)
+                .filter(|tail| tail.starts_with('/'))
+                .unwrap_or("")
+        };
         if runtime.config().node_mode == NodeMode::Validator && !route.is_empty() {
             return HTTPStatus::NOT_FOUND.into();
         }
@@ -382,6 +421,22 @@ fn handle(request: &mut http::Request) -> Status {
             };
             runtime.evaluate_policy(&incoming)
         };
+        if let Some(observation) = &worker.observation {
+            observation.record(Observation::new(
+                ObservationContext {
+                    node_mode: runtime.config().node_mode,
+                    timestamp_unix_ms,
+                    client_ip: ip,
+                    method: &method,
+                    host: header(request, "host").unwrap_or(""),
+                    path: &path,
+                    user_agent: &user_agent,
+                },
+                decision.as_ref().ok(),
+                runtime.config().telemetry_max_field_bytes,
+            ));
+            return Status::NGX_DECLINED;
+        }
         match decision {
             Ok(decision) => match decision.action {
                 Action::Allow => {

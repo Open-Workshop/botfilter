@@ -15,6 +15,13 @@ pub enum NodeMode {
     Validator,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementMode {
+    Enforce,
+    Observe,
+}
+
 /// The service cannot start with a partial configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +40,10 @@ pub struct Config {
     pub replay_zone_bytes: usize,
     pub replay_slots: usize,
     pub node_mode: NodeMode,
+    pub enforcement_mode: EnforcementMode,
+    pub telemetry_queue_capacity: usize,
+    pub telemetry_flush_interval_ms: u64,
+    pub telemetry_max_field_bytes: usize,
     pub public_origin: String,
     pub issuer_origin: String,
     pub issuer_route_prefix: String,
@@ -115,6 +126,26 @@ impl Config {
         ensure!(
             (1..=256).contains(&self.max_fingerprint_headers),
             "invalid fingerprint header limit"
+        );
+        ensure!(
+            (1..=100_000).contains(&self.telemetry_queue_capacity),
+            "invalid telemetry queue capacity"
+        );
+        ensure!(
+            (10..=60_000).contains(&self.telemetry_flush_interval_ms),
+            "invalid telemetry flush interval"
+        );
+        ensure!(
+            (64..=8192).contains(&self.telemetry_max_field_bytes),
+            "invalid telemetry field limit"
+        );
+        ensure!(
+            self.telemetry_queue_capacity.saturating_mul(
+                self.telemetry_max_field_bytes
+                    .saturating_mul(4)
+                    .saturating_add(512)
+            ) <= 64 * 1024 * 1024,
+            "telemetry queue exceeds the 64 MiB upper bound"
         );
         ensure!(
             (1..=1_000_000).contains(&self.session_cache_entries),
@@ -294,6 +325,7 @@ mod tests {
             path.parent().unwrap().join("policy.lua")
         );
         assert_eq!(config.session_ttl_seconds, 3600);
+        assert_eq!(config.enforcement_mode, EnforcementMode::Enforce);
     }
 
     #[test]
@@ -302,6 +334,36 @@ mod tests {
         let path = dir.path().join("invalid.toml");
         fs::write(&path, "session_ttl_seconds = 3600\n").unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn observation_configuration_is_explicit_and_bounded() {
+        let example = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/botfilter.toml"),
+        )
+        .unwrap();
+        for field in [
+            "enforcement_mode",
+            "telemetry_queue_capacity",
+            "telemetry_flush_interval_ms",
+            "telemetry_max_field_bytes",
+        ] {
+            let incomplete = example
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{field} =")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                toml::from_str::<Config>(&incomplete).is_err(),
+                "{field} was optional"
+            );
+        }
+        let oversized = example.replace(
+            "telemetry_queue_capacity = 2048",
+            "telemetry_queue_capacity = 100000",
+        );
+        let config: Config = toml::from_str(&oversized).unwrap();
+        assert!(config.validate().is_err());
     }
 
     #[test]
