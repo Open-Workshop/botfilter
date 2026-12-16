@@ -168,6 +168,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     clean_path = path.split("?", 1)[0]
                     matches = [event for event in observed if event.get("path") == clean_path]
                     assert any(event.get("would_action") == action and event.get("actual_action") == "allow" and event.get("reason") == reason for event in matches), (path, matches)
+                    assert all(isinstance(event.get("duration_ns"), int) and event["duration_ns"] > 0 for event in matches), matches
                     if data is not None:
                         assert any(event.get("method") == "POST" for event in matches), matches
                 assert "do-not-log" not in json.dumps(observed) and "upload-private-body" not in json.dumps(observed)

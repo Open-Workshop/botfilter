@@ -29,6 +29,7 @@ pub struct Observation {
     reason: String,
     policy_evaluated: bool,
     timestamp_unix_ms: u64,
+    duration_ns: u64,
     client_ip: IpAddr,
     method: String,
     host: String,
@@ -39,6 +40,7 @@ pub struct Observation {
 pub struct Context<'a> {
     pub node_mode: NodeMode,
     pub timestamp_unix_ms: u64,
+    pub duration_ns: u64,
     pub client_ip: IpAddr,
     pub method: &'a str,
     pub host: &'a str,
@@ -74,6 +76,7 @@ impl Observation {
             reason,
             policy_evaluated,
             timestamp_unix_ms: context.timestamp_unix_ms,
+            duration_ns: context.duration_ns,
             client_ip: context.client_ip,
             method: bounded(context.method, max_bytes),
             host: bounded(context.host, max_bytes),
@@ -178,6 +181,7 @@ mod tests {
         Context {
             node_mode: NodeMode::Validator,
             timestamp_unix_ms: 123,
+            duration_ns: 456,
             client_ip: "127.0.0.1".parse().unwrap(),
             method: "GET",
             host: "site.example",
@@ -198,6 +202,7 @@ mod tests {
         assert_eq!(value["would_action"], "challenge");
         assert_eq!(value["actual_action"], "allow");
         assert_eq!(value["node_mode"], "validator");
+        assert_eq!(value["duration_ns"], 456);
         assert_eq!(value["path"], "/м");
     }
 

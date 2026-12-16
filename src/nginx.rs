@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     ptr,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ngx::{
@@ -285,6 +285,7 @@ unsafe extern "C" fn access_handler(raw: *mut ngx_http_request_t) -> ngx_int_t {
 }
 
 fn handle(request: &mut http::Request) -> Status {
+    let started = Instant::now();
     let path = match request.path().to_str() {
         Ok(path) => path.to_owned(),
         Err(_) => return HTTPStatus::BAD_REQUEST.into(),
@@ -432,6 +433,7 @@ fn handle(request: &mut http::Request) -> Status {
                 ObservationContext {
                     node_mode: runtime.config().node_mode,
                     timestamp_unix_ms,
+                    duration_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     client_ip: ip,
                     method: &method,
                     host,
