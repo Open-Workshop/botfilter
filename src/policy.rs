@@ -31,6 +31,15 @@ pub struct Decision {
     pub policy_evaluated: bool,
 }
 
+pub fn crawler_decision(status: CrawlerStatus) -> Option<Decision> {
+    match status {
+        CrawlerStatus::Verified => Some(decision(Action::Allow, "crawler_verified")),
+        CrawlerStatus::Pending => Some(decision(Action::Allow, "crawler_pending")),
+        CrawlerStatus::Impersonated => Some(decision(Action::Deny, "crawler_identity_mismatch")),
+        CrawlerStatus::NotClaimed => None,
+    }
+}
+
 pub struct Request<'a> {
     pub ip: IpAddr,
     pub path: &'a str,
@@ -116,14 +125,8 @@ impl Policy {
     }
 
     pub fn decide(&self, request: &Request<'_>) -> mlua::Result<Decision> {
-        match request.crawler {
-            CrawlerStatus::Verified | CrawlerStatus::Pending => {
-                return Ok(decision(Action::Allow, "crawler_verified_or_pending"));
-            }
-            CrawlerStatus::Impersonated => {
-                return Ok(decision(Action::Deny, "crawler_identity_mismatch"));
-            }
-            CrawlerStatus::NotClaimed => {}
+        if let Some(decision) = crawler_decision(request.crawler) {
+            return Ok(decision);
         }
         if self.is_api_bot(request.path, request.user_agent) {
             return Ok(decision(Action::Allow, "declared_api_bot"));
@@ -280,15 +283,15 @@ mod tests {
             policy
                 .decide(&request("Googlebot", "/", CrawlerStatus::Pending))
                 .unwrap()
-                .action,
-            Action::Allow
+                .reason,
+            "crawler_pending"
         );
         assert_eq!(
             policy
                 .decide(&request("Googlebot", "/", CrawlerStatus::Verified))
                 .unwrap()
-                .action,
-            Action::Allow
+                .reason,
+            "crawler_verified"
         );
         assert_eq!(
             policy

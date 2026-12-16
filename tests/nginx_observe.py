@@ -88,6 +88,7 @@ def run_case(temp, upstream_port, role, mode):
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
+    source = source.replace('service_exceptions = []', '''service_exceptions = [{name="test", sources=["127.0.0.1/32"], hosts=["127.0.0.1"], methods=["GET"], paths=["/service"], path_prefixes=["/service-prefix"]}]''')
     if role == "validator":
         for old, new in {
             'node_mode = "standalone"': 'node_mode = "validator"',
@@ -145,6 +146,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                          ("/allow", None, "allow", "test_allow"),
                          ("/error", None, "error", "policy_error"),
                          ("/upload", b"upload-private-body", "challenge", "test_challenge"),
+                         ("/service", None, "allow", "service_test"),
+                         ("/service-prefix/item", None, "allow", "service_test"),
+                         ("/service-prefixx", None, "challenge", "test_challenge"),
                          ("/__botfilter/challenge", None, "challenge", "test_challenge")]
                 for path, data, _, _ in cases:
                     status, headers, body = request(base, path, data=data)
@@ -169,6 +173,10 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 assert "do-not-log" not in json.dumps(observed) and "upload-private-body" not in json.dumps(observed)
                 assert not any(event.get("path") == "/foreign-host" for event in observed)
             else:
+                status, headers, body = request(base, "/service")
+                assert status == 200 and body == b"upstream:" and "Set-Cookie" not in headers
+                status, _, _ = request(base, "/service-prefixx")
+                assert status == 403, status
                 status, _, _ = request(base, "/challenge")
                 assert status == 403, status
                 status, _, _ = request(base, "/deny")

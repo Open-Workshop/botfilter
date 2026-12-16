@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 use crate::{
     config::{Config, EnforcementMode, NodeMode},
-    policy::Action,
+    policy::{Action, Decision},
     replay,
     runtime::{Incoming, Runtime},
     telemetry::{Context as ObservationContext, Observation, ObservationSink},
@@ -399,7 +399,9 @@ fn handle(request: &mut http::Request) -> Status {
             session: cookie.as_deref(),
             now,
         };
-        let decision = if let Some(decision) = runtime.precheck(&initial) {
+        let decision = if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
+            Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
+        } else if let Some(decision) = runtime.precheck(&initial) {
             Ok(decision)
         } else {
             let maximum = runtime.config().max_fingerprint_headers;

@@ -14,7 +14,7 @@ use crate::{
     crawler::CrawlerVerifier,
     fingerprint,
     geo::GeoDb,
-    policy::{Action, CrawlerStatus, Decision, Policy, Request},
+    policy::{Action, CrawlerStatus, Decision, Policy, Request, crawler_decision},
     token::Tokens,
 };
 
@@ -182,23 +182,10 @@ impl Runtime {
                 policy_evaluated: false,
             });
         }
-        let crawler = self.crawlers.status(incoming.ip, incoming.user_agent);
-        match crawler {
-            CrawlerStatus::Verified | CrawlerStatus::Pending => {
-                return Some(Decision {
-                    action: Action::Allow,
-                    reason: "crawler_verified_or_pending".into(),
-                    policy_evaluated: false,
-                });
-            }
-            CrawlerStatus::Impersonated => {
-                return Some(Decision {
-                    action: Action::Deny,
-                    reason: "crawler_identity_mismatch".into(),
-                    policy_evaluated: false,
-                });
-            }
-            CrawlerStatus::NotClaimed => {}
+        if let Some(decision) =
+            crawler_decision(self.crawlers.status(incoming.ip, incoming.user_agent))
+        {
+            return Some(decision);
         }
         if self.policy.is_api_bot(incoming.path, incoming.user_agent) {
             return Some(Decision {

@@ -15,6 +15,7 @@ replay_slots = 8192
 node_mode = "standalone"
 enforcement_mode = "enforce"
 monitored_hosts = ["example.test"]
+service_exceptions = []
 telemetry_queue_capacity = 2048
 telemetry_flush_interval_ms = 1000
 telemetry_max_field_bytes = 1024

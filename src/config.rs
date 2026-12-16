@@ -1,10 +1,12 @@
 use std::{
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
 use crate::{captcha::CaptchaLayout, crawler::CrawlerConfig};
 use anyhow::{Context, ensure};
+use ipnet::IpNet;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -20,6 +22,17 @@ pub enum NodeMode {
 pub enum EnforcementMode {
     Enforce,
     Observe,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceException {
+    pub name: String,
+    pub sources: Vec<IpNet>,
+    pub hosts: Vec<String>,
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    pub path_prefixes: Vec<String>,
 }
 
 /// The service cannot start with a partial configuration.
@@ -42,6 +55,7 @@ pub struct Config {
     pub node_mode: NodeMode,
     pub enforcement_mode: EnforcementMode,
     pub monitored_hosts: Vec<String>,
+    pub service_exceptions: Vec<ServiceException>,
     pub telemetry_queue_capacity: usize,
     pub telemetry_flush_interval_ms: u64,
     pub telemetry_max_field_bytes: usize,
@@ -93,6 +107,53 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        for rule in &self.service_exceptions {
+            ensure!(
+                !rule.name.is_empty()
+                    && rule.name.len() <= 40
+                    && rule
+                        .name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+                "invalid service exception name"
+            );
+            ensure!(
+                !rule.sources.is_empty() && rule.sources.iter().all(|net| net.prefix_len() > 0),
+                "invalid service exception sources"
+            );
+            ensure!(
+                !rule.hosts.is_empty()
+                    && rule.hosts.iter().all(|host| self
+                        .monitored_hosts
+                        .iter()
+                        .any(|allowed| host.eq_ignore_ascii_case(allowed))),
+                "service exception host is not monitored"
+            );
+            ensure!(
+                !rule.methods.is_empty()
+                    && rule.methods.iter().all(|method| !method.is_empty()
+                        && method.len() <= 16
+                        && method.bytes().all(|c| c.is_ascii_uppercase())),
+                "invalid service exception methods"
+            );
+            ensure!(
+                !rule.paths.is_empty() || !rule.path_prefixes.is_empty(),
+                "service exception needs paths"
+            );
+            ensure!(
+                rule.paths
+                    .iter()
+                    .chain(&rule.path_prefixes)
+                    .all(|path| path.starts_with('/') && !path.contains(['?', '#'])),
+                "invalid service exception path"
+            );
+            ensure!(
+                rule.path_prefixes
+                    .iter()
+                    .all(|path| path != "/" && !path.ends_with('/')),
+                "invalid service exception path prefix"
+            );
+        }
         ensure!(
             !self.monitored_hosts.is_empty()
                 && self.monitored_hosts.iter().all(|host| {
@@ -298,6 +359,34 @@ impl Config {
             .iter()
             .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
     }
+
+    pub fn service_exception(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        method: &str,
+        path: &str,
+    ) -> Option<&str> {
+        let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+        self.service_exceptions
+            .iter()
+            .find(|rule| {
+                rule.sources.iter().any(|net| net.contains(&ip))
+                    && rule
+                        .hosts
+                        .iter()
+                        .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
+                    && rule.methods.iter().any(|allowed| allowed == method)
+                    && (rule.paths.iter().any(|allowed| allowed == path)
+                        || rule.path_prefixes.iter().any(|prefix| {
+                            path == prefix
+                                || path
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|tail| tail.starts_with('/'))
+                        }))
+            })
+            .map(|rule| rule.name.as_str())
+    }
 }
 
 fn valid_route(value: &str) -> bool {
@@ -364,6 +453,7 @@ mod tests {
         for field in [
             "enforcement_mode",
             "monitored_hosts",
+            "service_exceptions",
             "telemetry_queue_capacity",
             "telemetry_flush_interval_ms",
             "telemetry_max_field_bytes",
@@ -388,6 +478,51 @@ mod tests {
         assert!(config.monitors_host("EXAMPLE.TEST:443"));
         assert!(config.monitors_host("example.test."));
         assert!(!config.monitors_host("other.example.test"));
+    }
+
+    #[test]
+    fn service_exceptions_require_source_host_method_and_path() {
+        let example = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/botfilter.toml"),
+        )
+        .unwrap();
+        let example = example.replace("service_exceptions = []", "service_exceptions = [{ name = 'storage', sources = ['192.0.2.1/32'], hosts = ['example.test'], methods = ['POST'], paths = ['/internal/access/context'], path_prefixes = ['/transfer/ws'] }]");
+        let config: Config = toml::from_str(&example).unwrap();
+        config.validate().unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        assert_eq!(
+            config.service_exception(ip, "EXAMPLE.TEST:443", "POST", "/internal/access/context"),
+            Some("storage")
+        );
+        assert_eq!(
+            config.service_exception(ip, "example.test", "POST", "/transfer/ws/1"),
+            Some("storage")
+        );
+        assert_eq!(
+            config.service_exception(
+                "192.0.2.2".parse().unwrap(),
+                "example.test",
+                "POST",
+                "/internal/access/context"
+            ),
+            None
+        );
+        assert_eq!(
+            config.service_exception(ip, "other.test", "POST", "/internal/access/context"),
+            None
+        );
+        assert_eq!(
+            config.service_exception(ip, "example.test", "GET", "/internal/access/context"),
+            None
+        );
+        assert_eq!(
+            config.service_exception(ip, "example.test", "POST", "/transfer/ws-other"),
+            None
+        );
+        assert_eq!(
+            config.service_exception(ip, "example.test", "POST", "/internal/access/context/extra"),
+            None
+        );
     }
 
     #[test]
