@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
         for index, (mode, public) in enumerate((("issuer", issuer), ("validator", storage))):
             work = temp / mode; work.mkdir(); (work / "logs").mkdir(); (work / "mod").mkdir(); (work / "mod/1").write_text("ok")
             source = (root / "examples/botfilter.toml").read_text()
+            source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["issuer.bf.test", "storage.bf.test"]')
             source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
             for old, new in {
                 "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html",

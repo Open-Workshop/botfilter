@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-bench-") as temp:
     temp = pathlib.Path(temp); (temp / "logs").mkdir(); (temp / "bench").write_text("ok")
     (temp / "secret").write_bytes(os.urandom(32))
     source = (root / "examples/botfilter.toml").read_text()
+    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html",

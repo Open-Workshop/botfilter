@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     policy = (root / "examples/policy.lua").read_text()
     (temp / "policy.lua").write_text(policy)
     source = (root / "examples/botfilter.toml").read_text()
+    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1", "localhost"]')
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": temp / "policy.lua",

@@ -87,6 +87,7 @@ def run_case(temp, upstream_port, role, mode):
     }.items():
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
+    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
     if role == "validator":
         for old, new in {
             'node_mode = "standalone"': 'node_mode = "validator"',
@@ -149,6 +150,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     status, headers, body = request(base, path, data=data)
                     assert status == 200 and body == b"upstream:" + (data or b""), (path, status, body)
                     assert "Set-Cookie" not in headers and "Location" not in headers, path
+                other = urllib.request.Request(base + "/foreign-host", headers={"Host": "other.example.test"})
+                with urllib.request.urlopen(other, timeout=5) as response:
+                    assert response.status == 200 and response.read() == b"upstream:"
                 log = work / "nginx.error.log"
                 for _ in range(100):
                     observed = events(log)
@@ -163,6 +167,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     if data is not None:
                         assert any(event.get("method") == "POST" for event in matches), matches
                 assert "do-not-log" not in json.dumps(observed) and "upload-private-body" not in json.dumps(observed)
+                assert not any(event.get("path") == "/foreign-host" for event in observed)
             else:
                 status, _, _ = request(base, "/challenge")
                 assert status == 403, status

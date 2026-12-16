@@ -313,6 +313,10 @@ fn handle(request: &mut http::Request) -> Status {
             return HTTPStatus::SERVICE_UNAVAILABLE.into();
         };
         let runtime = &worker.runtime;
+        let host = header(request, "host").unwrap_or("");
+        if !runtime.config().monitors_host(host) {
+            return Status::NGX_DECLINED;
+        }
         let cookie = session_cookie(request, &runtime.config().cookie_name).map(str::to_owned);
         let route = if runtime.config().enforcement_mode == EnforcementMode::Observe {
             ""
@@ -428,7 +432,7 @@ fn handle(request: &mut http::Request) -> Status {
                     timestamp_unix_ms,
                     client_ip: ip,
                     method: &method,
-                    host: header(request, "host").unwrap_or(""),
+                    host,
                     path: &path,
                     user_agent: &user_agent,
                 },

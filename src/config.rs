@@ -41,6 +41,7 @@ pub struct Config {
     pub replay_slots: usize,
     pub node_mode: NodeMode,
     pub enforcement_mode: EnforcementMode,
+    pub monitored_hosts: Vec<String>,
     pub telemetry_queue_capacity: usize,
     pub telemetry_flush_interval_ms: u64,
     pub telemetry_max_field_bytes: usize,
@@ -92,6 +93,17 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.monitored_hosts.is_empty()
+                && self.monitored_hosts.iter().all(|host| {
+                    !host.is_empty()
+                        && host.len() <= 253
+                        && host
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+                }),
+            "monitored_hosts must contain explicit DNS names or IPv4 addresses"
+        );
         ensure!(
             self.route_prefix.starts_with('/')
                 && !self.route_prefix.ends_with('/')
@@ -279,6 +291,13 @@ impl Config {
         self.crawlers.validate()?;
         Ok(())
     }
+
+    pub fn monitors_host(&self, host: &str) -> bool {
+        let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+        self.monitored_hosts
+            .iter()
+            .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
+    }
 }
 
 fn valid_route(value: &str) -> bool {
@@ -344,6 +363,7 @@ mod tests {
         .unwrap();
         for field in [
             "enforcement_mode",
+            "monitored_hosts",
             "telemetry_queue_capacity",
             "telemetry_flush_interval_ms",
             "telemetry_max_field_bytes",
@@ -364,6 +384,10 @@ mod tests {
         );
         let config: Config = toml::from_str(&oversized).unwrap();
         assert!(config.validate().is_err());
+        let config: Config = toml::from_str(&example).unwrap();
+        assert!(config.monitors_host("EXAMPLE.TEST:443"));
+        assert!(config.monitors_host("example.test."));
+        assert!(!config.monitors_host("other.example.test"));
     }
 
     #[test]
