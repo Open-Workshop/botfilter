@@ -182,6 +182,16 @@ impl Runtime {
                 policy_evaluated: false,
             });
         }
+        let has_valid_session = incoming.session.is_some_and(|session| {
+            self.session_is_valid(session, incoming.user_agent, incoming.now)
+        });
+        if has_valid_session {
+            return Some(Decision {
+                action: Action::Allow,
+                reason: "valid_session".into(),
+                policy_evaluated: false,
+            });
+        }
         if let Some(decision) =
             crawler_decision(self.crawlers.status(incoming.ip, incoming.user_agent))
         {
@@ -191,16 +201,6 @@ impl Runtime {
             return Some(Decision {
                 action: Action::Allow,
                 reason: "declared_api_bot".into(),
-                policy_evaluated: false,
-            });
-        }
-        let has_valid_session = incoming.session.is_some_and(|session| {
-            self.session_is_valid(session, incoming.user_agent, incoming.now)
-        });
-        if has_valid_session {
-            return Some(Decision {
-                action: Action::Allow,
-                reason: "valid_session".into(),
                 policy_evaluated: false,
             });
         }
@@ -398,7 +398,9 @@ mod tests {
             toml::from_str(&fs::read_to_string(project.join("examples/botfilter.toml")).unwrap())
                 .unwrap();
         // Keep unit tests independent of external network services.
-        config["crawlers"]["rules"] = toml::Value::Array(Vec::new());
+        config["crawlers"]["rules"] = toml::Value::Array(vec![toml::from_str::<toml::Value>(
+            "name = 'test'\nuser_agent_tokens = ['TestCrawler']\ndns_suffixes = []\nnetworks = ['192.0.2.0/24']\n",
+        ).unwrap()]);
         for (field, path) in [
             ("policy_file", project.join("examples/policy.lua")),
             (
@@ -447,6 +449,25 @@ mod tests {
             session: None,
             now,
         };
+        let crawler_session = runtime.tokens.issue_session("TestCrawler/1", now).unwrap();
+        let crawler_request = Incoming {
+            ip: "192.0.2.1".parse().unwrap(),
+            user_agent: "TestCrawler/1",
+            session: Some(&crawler_session),
+            ..request
+        };
+        assert_eq!(
+            runtime.precheck(&crawler_request).unwrap().reason,
+            "valid_session"
+        );
+        let crawler_without_session = Incoming {
+            session: None,
+            ..crawler_request
+        };
+        assert_eq!(
+            runtime.precheck(&crawler_without_session).unwrap().reason,
+            "crawler_verified"
+        );
         assert_eq!(
             runtime.evaluate(&request).unwrap().action,
             Action::Challenge

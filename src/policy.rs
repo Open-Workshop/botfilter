@@ -35,7 +35,9 @@ pub fn crawler_decision(status: CrawlerStatus) -> Option<Decision> {
     match status {
         CrawlerStatus::Verified => Some(decision(Action::Allow, "crawler_verified")),
         CrawlerStatus::Pending => Some(decision(Action::Allow, "crawler_pending")),
-        CrawlerStatus::Impersonated => Some(decision(Action::Deny, "crawler_identity_mismatch")),
+        CrawlerStatus::Impersonated => {
+            Some(decision(Action::Challenge, "crawler_identity_mismatch"))
+        }
         CrawlerStatus::NotClaimed => None,
     }
 }
@@ -125,14 +127,14 @@ impl Policy {
     }
 
     pub fn decide(&self, request: &Request<'_>) -> mlua::Result<Decision> {
+        if request.has_valid_session {
+            return Ok(decision(Action::Allow, "valid_session"));
+        }
         if let Some(decision) = crawler_decision(request.crawler) {
             return Ok(decision);
         }
         if self.is_api_bot(request.path, request.user_agent) {
             return Ok(decision(Action::Allow, "declared_api_bot"));
-        }
-        if request.has_valid_session {
-            return Ok(decision(Action::Allow, "valid_session"));
         }
         self.ticks.set(0);
         let names = request.header_names.join(",");
@@ -298,7 +300,13 @@ mod tests {
                 .decide(&request("Googlebot", "/", CrawlerStatus::Impersonated))
                 .unwrap()
                 .action,
-            Action::Deny
+            Action::Challenge
+        );
+        let mut impersonator_with_session = request("Googlebot", "/", CrawlerStatus::Impersonated);
+        impersonator_with_session.has_valid_session = true;
+        assert_eq!(
+            policy.decide(&impersonator_with_session).unwrap().reason,
+            "valid_session"
         );
         assert_eq!(
             policy
@@ -349,6 +357,35 @@ mod tests {
                 policy_evaluated: true
             }
         );
+    }
+
+    #[test]
+    fn example_policy_challenges_chinese_ips_but_preserves_search_exemptions() {
+        let script = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/policy.lua"),
+        )
+        .unwrap();
+        let policy = Policy::new(&script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
+        let mut req = request(
+            "Mozilla/5.0 Chrome/140.0 Safari/537.36",
+            "/mod/1",
+            CrawlerStatus::NotClaimed,
+        );
+        req.country = Some("CN");
+        assert_eq!(policy.decide(&req).unwrap().reason, "country_cn");
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
+        req.crawler = CrawlerStatus::Verified;
+        assert_eq!(policy.decide(&req).unwrap().reason, "crawler_verified");
+        req.crawler = CrawlerStatus::Pending;
+        assert_eq!(policy.decide(&req).unwrap().reason, "crawler_pending");
+        req.crawler = CrawlerStatus::NotClaimed;
+        req.has_valid_session = true;
+        assert_eq!(policy.decide(&req).unwrap().reason, "valid_session");
+        req.has_valid_session = false;
+        req.country = Some("RU");
+        assert_ne!(policy.decide(&req).unwrap().reason, "country_cn");
+        req.country = None;
+        assert_ne!(policy.decide(&req).unwrap().reason, "country_cn");
     }
 
     #[test]

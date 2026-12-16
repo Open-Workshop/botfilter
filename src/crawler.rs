@@ -532,6 +532,35 @@ mod tests {
     }
 
     #[test]
+    fn example_covers_yandex_rendering_without_matching_yandex_browser() {
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config: crate::config::Config = toml::from_str(
+            &std::fs::read_to_string(project.join("examples/botfilter.toml")).unwrap(),
+        )
+        .unwrap();
+        let mut crawlers = config.crawlers;
+        crawlers.rules.retain(|rule| rule.name == "yandex");
+        assert_eq!(crawlers.rules.len(), 1);
+        crawlers.rules[0].networks = vec!["192.0.2.0/24".parse().unwrap()];
+        let verifier = CrawlerVerifier::start(crawlers).unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        for ua in [
+            "YandexBot/3.0",
+            "YandexRenderResourcesBot/1.0",
+            "YandexScreenshotBot/3.0",
+            "YandexMobileScreenShotBot/1.0",
+            "YandexMetrika/4.0",
+            "YaDirectFetcher/1.0",
+        ] {
+            assert_eq!(verifier.status(ip, ua), CrawlerStatus::Verified, "{ua}");
+        }
+        assert_eq!(
+            verifier.status(ip, "Mozilla/5.0 YaBrowser/26.1"),
+            CrawlerStatus::NotClaimed
+        );
+    }
+
+    #[test]
     fn claimed_feed_bot_is_allowed_before_background_verification() {
         let feed = FeedConfig {
             url: "https://example.test/robots.json".into(),

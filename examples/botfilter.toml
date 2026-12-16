@@ -65,13 +65,13 @@ networks = []
 
 [[crawlers.rules]]
 name = "bing"
-user_agent_tokens = ["bingbot"]
+user_agent_tokens = ["bingbot", "BingPreview", "BingVideoPreview", "MicrosoftPreview", "adidxbot"]
 dns_suffixes = ["search.msn.com"]
 networks = []
 
 [[crawlers.rules]]
 name = "yandex"
-user_agent_tokens = ["YandexBot", "YandexImages", "YandexMobileBot", "YandexComBot", "YandexFavicons", "YandexMedia", "YandexVideo", "YandexBlogs", "YandexWebmaster"]
+user_agent_tokens = ["YandexAccessibilityBot", "YandexAdNet", "YandexAdditional", "YandexBlogs", "YandexBot", "YandexCalendar", "YandexCheckBot", "YandexComBot", "YandexDirect", "YandexFavicons", "YandexFeed", "YandexImages", "YandexImageResizer", "YandexMarket", "YandexMedia", "YandexMetrika", "YandexMobileBot", "YandexMobileScreenShotBot", "YandexOntoDB", "YandexPagechecker", "YandexPartner", "YandexRCA", "YandexRenderResourcesBot", "YandexScreenshotBot", "YandexSearchShop", "YandexSitelinks", "YandexSpravBot", "YandexTracker", "YandexUserproxy", "YandexVertis", "YandexVerticals", "YandexVideo", "YandexWebmaster", "YaDirectFetcher"]
 dns_suffixes = ["yandex.ru", "yandex.net", "yandex.com"]
 networks = []
 
@@ -87,3 +87,16 @@ name = "yahoo"
 user_agent_tokens = ["Slurp"]
 dns_suffixes = ["crawl.yahoo.net"]
 networks = []
+
+[[crawlers.rules]]
+name = "baidu"
+user_agent_tokens = ["Baiduspider", "BaiduMobaider"]
+dns_suffixes = ["baidu.com", "baidu.jp"]
+networks = []
+
+[[crawlers.rules]]
+name = "openai_search"
+user_agent_tokens = ["OAI-SearchBot"]
+dns_suffixes = []
+networks = []
+feed = { url = "https://openai.com/searchbot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
