@@ -302,13 +302,11 @@ fn record_funnel(
     ));
 }
 
-fn render_challenge(runtime: &Runtime, flow: Option<&FlowContext>) -> String {
+fn render_challenge(runtime: &Runtime, flow: Option<&FlowContext>) -> anyhow::Result<String> {
     let encoded = flow
         .and_then(|flow| runtime.verifier().seal_flow(flow).ok())
         .unwrap_or_default();
-    runtime
-        .challenge_html
-        .replace("{{BOTFILTER_FLOW}}", &encoded)
+    crate::challenge_page::render(&runtime.challenge_html, &encoded)
 }
 
 fn handle(request: &mut http::Request) -> Status {
@@ -373,8 +371,11 @@ fn handle(request: &mut http::Request) -> Status {
                     return HTTPStatus::BAD_REQUEST.into();
                 };
                 let Ok(grant) = runtime.resolve_redirect(&token, &user_agent, now) else { return HTTPStatus::FORBIDDEN.into() };
+                let Ok(html) = render_challenge(runtime, grant.flow.as_ref()) else {
+                    if let Some(flow) = &grant.flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
+                    return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                };
                 if let Some(flow) = &grant.flow { record_funnel(worker, "botfilter.challenge_page_response", flow, None); }
-                let html = render_challenge(runtime, grant.flow.as_ref());
                 return respond(
                     request,
                     HTTPStatus::OK,
@@ -539,11 +540,12 @@ fn handle(request: &mut http::Request) -> Status {
                 }
                 Action::Challenge => {
                     let flow = if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() };
-                    if let Some(flow) = &flow {
-                        record_funnel(worker, "botfilter.challenge_offered", flow, None);
-                        record_funnel(worker, "botfilter.challenge_page_response", flow, None);
-                    }
-                    let html = render_challenge(runtime, flow.as_ref());
+                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); }
+                    let Ok(html) = render_challenge(runtime, flow.as_ref()) else {
+                        if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
+                        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                    };
+                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_page_response", flow, None); }
                     respond(request, HTTPStatus::FORBIDDEN, "text/html; charset=utf-8", html.as_bytes())
                 },
                 Action::Deny => respond(

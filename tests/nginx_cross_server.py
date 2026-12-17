@@ -108,7 +108,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         with open_url(location) as response:
             page = response.read().decode()
             assert "Проверим, что вы человек" in page
-        context = re.search(r'<meta name="botfilter-flow" content="([A-Za-z0-9_-]+)">', page)
+        context = re.search(r'data-flow="([A-Za-z0-9_-]+)"', page)
         assert context
         with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Flow': context.group(1)}) as response:
             assert response.status == 204

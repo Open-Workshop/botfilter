@@ -3,27 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="botfilter-flow" content="{{BOTFILTER_FLOW}}">
   <title>Проверка браузера — Open Workshop</title>
   <style>
     body { font: 16px system-ui, sans-serif; color: #242331; background: #f5f4fa; margin: 0; }
     main { background: white; max-width: 34rem; margin: 7vh auto; padding: 2rem; border-radius: 1rem; box-shadow: 0 4px 24px #23204416; }
-    img { display: block; max-width: 100%; margin: 1rem 0; } #captcha-image { cursor: crosshair; margin: 0; }
-    #captcha-frame { position: relative; display: inline-block; max-width: 100%; }
-    .marker { position: absolute; transform: translate(-50%, -50%); border-radius: 50%; background: #4936b5; color: white; font-weight: bold; width: 1.4rem; height: 1.4rem; text-align: center; line-height: 1.4rem; pointer-events: none; }
+    img { display: block; max-width: 100%; margin: 1rem 0; } #{{BOTFILTER_IMAGE}} { cursor: crosshair; margin: 0; }
+    #{{BOTFILTER_FRAME}} { position: relative; display: inline-block; max-width: 100%; }
+    .{{BOTFILTER_MARKER}} { position: absolute; transform: translate(-50%, -50%); border-radius: 50%; background: #4936b5; color: white; font-weight: bold; width: 1.4rem; height: 1.4rem; text-align: center; line-height: 1.4rem; pointer-events: none; }
     button { font: inherit; padding: .6rem 1rem; margin: .25rem .4rem .25rem 0; cursor: pointer; }
-    p { line-height: 1.5; } #status { min-height: 3em; }
+    p { line-height: 1.5; } #{{BOTFILTER_STATUS}} { min-height: 3em; }
   </style>
-  <script src="{{BOTFILTER_PREFIX}}/challenge.js" defer></script>
+  <script src="{{BOTFILTER_PREFIX}}/challenge.js" data-bindings="{{BOTFILTER_BINDINGS}}" data-flow="{{BOTFILTER_FLOW}}" defer></script>
 </head>
 <body><main>
   <h1>Проверим, что вы человек</h1>
   <p>Нажмите на символы на большой картинке в том порядке, в котором они показаны на маленькой.</p>
-  <img id="captcha-prompt" alt="Символы, которые нужно выбрать по порядку">
-  <div id="captcha-frame"><img id="captcha-image" alt="Картинка с символами для выбора"></div>
-  <p id="status" role="status" aria-live="polite">Получаем задание…</p>
-  <button id="submit" type="button" disabled>Проверить</button>
-  <button id="reset" type="button">Очистить выбор</button>
+  <img id="{{BOTFILTER_PROMPT}}" alt="Символы, которые нужно выбрать по порядку">
+  <div id="{{BOTFILTER_FRAME}}"><img id="{{BOTFILTER_IMAGE}}" alt="Картинка с символами для выбора"></div>
+  <p id="{{BOTFILTER_STATUS}}" role="status" aria-live="polite">Получаем задание…</p>
+  <button id="{{BOTFILTER_SUBMIT}}" type="button" disabled>Проверить</button>
+  <button id="{{BOTFILTER_RESET}}" type="button">Очистить выбор</button>
   <p>Вы бот? Вы можете обращаться к API без регистрации. Подробнее — на странице <a href="https://openworkshop.miskler.ru/apis">API</a>.</p>
   <noscript><p>Для проверки нужен JavaScript. Для автоматических запросов используйте API.</p></noscript>
 </main></body></html>

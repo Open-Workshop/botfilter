@@ -68,7 +68,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
                 if process.poll() is not None: raise RuntimeError('NGINX exited')
                 time.sleep(.05)
         assert status == 403
-        match = re.search(rb'<meta name="botfilter-flow" content="([A-Za-z0-9_-]+)">', page)
+        match = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', page)
         assert match and b'risk_test' not in page
         flow = match.group(1).decode()
         assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 204
@@ -90,7 +90,13 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
         assert status == 403
         status, _, abandoned_page = request(base, '/mod/2')
-        assert status == 403 and b'botfilter-flow' in abandoned_page
+        assert status == 403 and b'data-flow=' in abandoned_page
+        first_names = re.search(rb'data-bindings="([A-Za-z0-9_ -]+)"', page).group(1).split()
+        next_names = re.search(rb'data-bindings="([A-Za-z0-9_ -]+)"', abandoned_page).group(1).split()
+        assert len(first_names) == len(set(first_names)) == 7
+        assert len(next_names) == len(set(next_names)) == 7
+        assert set(first_names).isdisjoint(next_names)
+        assert b'id="captcha-image"' not in page and b'{{BOTFILTER_' not in page
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             observed = events(temp / 'error.log')

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     captcha::CaptchaPool,
+    challenge_page,
     config::{Config, EnforcementMode, NodeMode, parse_origin},
     crawler::CrawlerVerifier,
     fingerprint,
@@ -72,14 +73,7 @@ impl Runtime {
         .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
         let html =
             fs::read_to_string(&config.challenge_template).context("read challenge template")?;
-        ensure!(
-            html.contains("{{BOTFILTER_PREFIX}}"),
-            "challenge template must contain {{BOTFILTER_PREFIX}}"
-        );
-        ensure!(
-            html.contains("{{BOTFILTER_FLOW}}"),
-            "challenge template must contain {{BOTFILTER_FLOW}}"
-        );
+        challenge_page::validate_template(&html)?;
         ensure!(
             !fs::read(&config.denied_template)?.is_empty(),
             "denial template is empty"
@@ -102,14 +96,7 @@ impl Runtime {
         let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
         let challenge_html =
             fs::read_to_string(&config.challenge_template).context("read challenge template")?;
-        ensure!(
-            challenge_html.contains("{{BOTFILTER_PREFIX}}"),
-            "challenge template must contain {{BOTFILTER_PREFIX}}"
-        );
-        ensure!(
-            challenge_html.contains("{{BOTFILTER_FLOW}}"),
-            "challenge template must contain {{BOTFILTER_FLOW}}"
-        );
+        challenge_page::validate_template(&challenge_html)?;
         let challenge_html = challenge_html.replace("{{BOTFILTER_PREFIX}}", &config.route_prefix);
         let denied_html =
             fs::read_to_string(&config.denied_template).context("read denial template")?;

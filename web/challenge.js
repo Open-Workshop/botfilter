@@ -1,14 +1,17 @@
 import { solve } from './altcha.js';
 
-const endpoint = new URL('.', document.currentScript.src);
-const flow = document.querySelector('meta[name="botfilter-flow"]')?.content || '';
-const status = document.getElementById('status');
-const image = document.getElementById('captcha-image');
-const frame = document.getElementById('captcha-frame');
-const prompt = document.getElementById('captcha-prompt');
-const button = document.getElementById('submit');
-const reset = document.getElementById('reset');
+const script = document.currentScript;
+const endpoint = new URL('.', script.src);
+const flow = script.dataset.flow || '';
+const [promptId, frameId, imageId, statusId, buttonId, resetId, markerClass] = (script.dataset.bindings || '').split(' ');
+const status = document.getElementById(statusId);
+const image = document.getElementById(imageId);
+const frame = document.getElementById(frameId);
+const prompt = document.getElementById(promptId);
+const button = document.getElementById(buttonId);
+const reset = document.getElementById(resetId);
 const choices = [];
+const markers = [];
 let ticket;
 let solution;
 let returnTo;
@@ -44,16 +47,17 @@ image.addEventListener('click', event => {
     y: Math.floor((event.clientY - box.top) * image.naturalHeight / box.height),
   });
   const marker = document.createElement('span');
-  marker.className = 'marker';
+  marker.className = markerClass;
   marker.textContent = String(choices.length);
   marker.style.left = `${100 * (event.clientX - box.left) / box.width}%`;
   marker.style.top = `${100 * (event.clientY - box.top) / box.height}%`;
   frame.appendChild(marker);
+  markers.push(marker);
   show(`Выбрано символов: ${choices.length}. Нажмите «Проверить», когда закончите.`);
   update();
 });
 
-reset.addEventListener('click', () => { choices.length = 0; frame.querySelectorAll('.marker').forEach(marker => marker.remove()); show('Выбор очищен.'); update(); });
+reset.addEventListener('click', () => { choices.length = 0; markers.splice(0).forEach(marker => marker.remove()); show('Выбор очищен.'); update(); });
 
 button.addEventListener('click', async () => {
   button.disabled = true;
