@@ -80,6 +80,10 @@ pub struct Config {
     pub lua_memory_bytes: usize,
     pub lua_instruction_limit: u32,
     pub api_prefixes: Vec<String>,
+    pub api_hosts: Vec<String>,
+    pub cors_preflight_hosts: Vec<String>,
+    pub cors_preflight_origins: Vec<String>,
+    pub cors_preflight_methods: Vec<String>,
     pub public_paths: Vec<String>,
     pub crawlers: CrawlerConfig,
 }
@@ -343,6 +347,26 @@ impl Config {
                     .all(|p| p.starts_with('/') && !p.contains('?') && !p.contains('#')),
             "api_prefixes must contain absolute URL paths"
         );
+        for host in self.api_hosts.iter().chain(&self.cors_preflight_hosts) {
+            ensure!(
+                self.monitored_hosts
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(host)),
+                "API and CORS hosts must be monitored hosts"
+            );
+        }
+        for origin in &self.cors_preflight_origins {
+            let parsed = parse_origin(origin)?;
+            ensure!(parsed.scheme() == "https", "CORS origins must use HTTPS");
+        }
+        ensure!(
+            self.cors_preflight_methods
+                .iter()
+                .all(|method| !method.is_empty()
+                    && method.len() <= 16
+                    && method.bytes().all(|c| c.is_ascii_uppercase())),
+            "invalid CORS preflight method"
+        );
         ensure!(
             self.public_paths
                 .iter()
@@ -358,6 +382,38 @@ impl Config {
         self.monitored_hosts
             .iter()
             .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
+    }
+
+    pub fn is_api_host(&self, host: &str) -> bool {
+        let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+        self.api_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    }
+
+    pub fn cors_preflight_allowed(
+        &self,
+        host: &str,
+        method: &str,
+        origin: Option<&str>,
+        requested_method: Option<&str>,
+    ) -> bool {
+        let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+        method == "OPTIONS"
+            && self
+                .cors_preflight_hosts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            && origin.is_some_and(|origin| {
+                self.cors_preflight_origins
+                    .iter()
+                    .any(|allowed| allowed == origin)
+            })
+            && requested_method.is_some_and(|method| {
+                self.cors_preflight_methods
+                    .iter()
+                    .any(|allowed| allowed == method)
+            })
     }
 
     pub fn service_exception(
@@ -454,6 +510,10 @@ mod tests {
             "enforcement_mode",
             "monitored_hosts",
             "service_exceptions",
+            "api_hosts",
+            "cors_preflight_hosts",
+            "cors_preflight_origins",
+            "cors_preflight_methods",
             "telemetry_queue_capacity",
             "telemetry_flush_interval_ms",
             "telemetry_max_field_bytes",
@@ -478,6 +538,65 @@ mod tests {
         assert!(config.monitors_host("EXAMPLE.TEST:443"));
         assert!(config.monitors_host("example.test."));
         assert!(!config.monitors_host("other.example.test"));
+    }
+
+    #[test]
+    fn preflights_are_limited_to_configured_origin_host_and_method() {
+        let example = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/botfilter.toml"),
+        )
+        .unwrap();
+        let example = example
+            .replace(
+                "cors_preflight_hosts = []",
+                "cors_preflight_hosts = ['example.test']",
+            )
+            .replace(
+                "cors_preflight_origins = []",
+                "cors_preflight_origins = ['https://site.test']",
+            )
+            .replace(
+                "cors_preflight_methods = []",
+                "cors_preflight_methods = ['POST']",
+            );
+        let config: Config = toml::from_str(&example).unwrap();
+        config.validate().unwrap();
+        assert!(config.cors_preflight_allowed(
+            "EXAMPLE.TEST:443",
+            "OPTIONS",
+            Some("https://site.test"),
+            Some("POST")
+        ));
+        assert!(!config.cors_preflight_allowed(
+            "example.test",
+            "POST",
+            Some("https://site.test"),
+            Some("POST")
+        ));
+        assert!(!config.cors_preflight_allowed(
+            "other.test",
+            "OPTIONS",
+            Some("https://site.test"),
+            Some("POST")
+        ));
+        assert!(!config.cors_preflight_allowed(
+            "example.test",
+            "OPTIONS",
+            Some("https://evil.test"),
+            Some("POST")
+        ));
+        assert!(!config.cors_preflight_allowed(
+            "example.test",
+            "OPTIONS",
+            Some("https://site.test"),
+            Some("DELETE")
+        ));
+        assert!(!config.cors_preflight_allowed(
+            "example.test",
+            "OPTIONS",
+            Some("https://site.test"),
+            None
+        ));
     }
 
     #[test]

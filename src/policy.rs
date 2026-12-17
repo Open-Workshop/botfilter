@@ -229,7 +229,7 @@ fn path_matches(path: &str, prefix: &str) -> bool {
             .is_some_and(|tail| prefix.ends_with('/') || tail.starts_with('/'))
 }
 
-fn is_declared_api_bot(ua: &str) -> bool {
+pub(crate) fn is_declared_api_bot(ua: &str) -> bool {
     if !ua.starts_with("ScrapingOWDB/") {
         return false;
     }

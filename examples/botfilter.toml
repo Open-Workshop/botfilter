@@ -39,6 +39,10 @@ session_ttl_seconds = 3600
 lua_memory_bytes = 2097152
 lua_instruction_limit = 50000
 api_prefixes = ["/api"]
+api_hosts = []
+cors_preflight_hosts = []
+cors_preflight_origins = []
+cors_preflight_methods = []
 public_paths = ["/apis"]
 
 [captcha_layout]

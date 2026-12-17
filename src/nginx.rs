@@ -428,6 +428,7 @@ fn handle(request: &mut http::Request) -> Status {
         }
         let initial = Incoming {
             ip,
+            host,
             path: &path,
             method: &method,
             user_agent: &user_agent,
@@ -443,6 +444,8 @@ fn handle(request: &mut http::Request) -> Status {
         };
         let decision = if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
             Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
+        } else if runtime.config().cors_preflight_allowed(host, &method, header(request, "origin"), header(request, "access-control-request-method")) {
+            Ok(Decision { action: Action::Allow, reason: "cors_preflight".into(), policy_evaluated: false })
         } else if let Some(decision) = runtime.precheck(&initial) {
             Ok(decision)
         } else {
@@ -469,10 +472,10 @@ fn handle(request: &mut http::Request) -> Status {
             };
             runtime.evaluate_policy(&incoming)
         };
-        if runtime.config().enforcement_mode == EnforcementMode::Observe {
-            if let Some(observation) = &worker.observation { observation.record(Observation::new(
+        if let Some(observation) = &worker.observation { observation.record(Observation::new(
                 ObservationContext {
                     node_mode: runtime.config().node_mode,
+                    enforcement_mode: runtime.config().enforcement_mode,
                     timestamp_unix_ms,
                     duration_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     client_ip: ip,
@@ -484,6 +487,7 @@ fn handle(request: &mut http::Request) -> Status {
                 decision.as_ref().ok(),
                 runtime.config().telemetry_max_field_bytes,
             )); }
+        if runtime.config().enforcement_mode == EnforcementMode::Observe {
             return Status::NGX_DECLINED;
         }
         match decision {

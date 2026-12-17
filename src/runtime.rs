@@ -15,12 +15,15 @@ use crate::{
     crawler::CrawlerVerifier,
     fingerprint,
     geo::GeoDb,
-    policy::{Action, CrawlerStatus, Decision, Policy, Request, crawler_decision},
+    policy::{
+        Action, CrawlerStatus, Decision, Policy, Request, crawler_decision, is_declared_api_bot,
+    },
     token::{FlowContext, RedirectGrant, Tokens},
 };
 
 pub struct Incoming<'a> {
     pub ip: IpAddr,
+    pub host: &'a str,
     pub path: &'a str,
     pub method: &'a str,
     pub user_agent: &'a str,
@@ -192,7 +195,9 @@ impl Runtime {
         {
             return Some(decision);
         }
-        if self.policy.is_api_bot(incoming.path, incoming.user_agent) {
+        if self.policy.is_api_bot(incoming.path, incoming.user_agent)
+            || (self.config.is_api_host(incoming.host) && is_declared_api_bot(incoming.user_agent))
+        {
             return Some(Decision {
                 action: Action::Allow,
                 reason: "declared_api_bot".into(),
@@ -400,6 +405,9 @@ mod tests {
         config["crawlers"]["rules"] = toml::Value::Array(vec![toml::from_str::<toml::Value>(
             "name = 'test'\nuser_agent_tokens = ['TestCrawler']\ndns_suffixes = []\nnetworks = ['192.0.2.0/24']\n",
         ).unwrap()]);
+        config["monitored_hosts"] =
+            toml::Value::Array(vec!["site.example".into(), "api.example".into()]);
+        config["api_hosts"] = toml::Value::Array(vec!["api.example".into()]);
         for (field, path) in [
             ("policy_file", project.join("examples/policy.lua")),
             (
@@ -435,6 +443,7 @@ mod tests {
         assert!(!runtime.session_is_valid(&session, "browser", now + 3600));
         let request = Incoming {
             ip: "81.2.69.142".parse().unwrap(),
+            host: "site.example",
             path: "/mod/1",
             method: "GET",
             user_agent: "Firefox/140.0",
@@ -492,6 +501,23 @@ mod tests {
         let decision = runtime.evaluate(&api_bot).unwrap();
         assert_eq!(decision.action, Action::Allow);
         assert!(!decision.policy_evaluated);
+        let direct_api = Incoming {
+            host: "API.example:443",
+            path: "/games",
+            ..api_bot
+        };
+        assert_eq!(
+            runtime.evaluate(&direct_api).unwrap().reason,
+            "declared_api_bot"
+        );
+        let website = Incoming {
+            host: "site.example",
+            ..direct_api
+        };
+        assert_eq!(
+            runtime.evaluate(&website).unwrap().action,
+            Action::Challenge
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         let challenge = loop {
             if let Some(challenge) = runtime

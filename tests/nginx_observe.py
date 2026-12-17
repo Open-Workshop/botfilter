@@ -29,6 +29,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
     do_GET = handle_request
     do_POST = handle_request
+    do_OPTIONS = handle_request
 
     def log_message(self, *_):
         pass
@@ -69,6 +70,11 @@ def run_case(temp, upstream_port, role, mode):
     (work / "logs").mkdir()
     (work / "secret").write_bytes(os.urandom(32))
     (work / "policy.lua").write_text('''return function(request)
+      if request.path == "/header-casing" then
+        local found = {} for _, name in ipairs(request.header_names) do found[name] = true end
+        if found["accept-language"] and found["sec-fetch-mode"] then return {action="allow", reason="headers_normalized"} end
+        return {action="challenge", reason="headers_not_normalized"}
+      end
       if request.path == "/deny" then return {action="deny", reason="test_deny"} end
       if request.path == "/allow" then return {action="allow", reason="test_allow"} end
       if request.path == "/error" then return {action="invalid", reason="test_error"} end
@@ -88,6 +94,10 @@ def run_case(temp, upstream_port, role, mode):
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
+    source = source.replace('api_hosts = []', 'api_hosts = ["127.0.0.1"]')
+    source = source.replace('cors_preflight_hosts = []', 'cors_preflight_hosts = ["127.0.0.1"]')
+    source = source.replace('cors_preflight_origins = []', 'cors_preflight_origins = ["https://site.test"]')
+    source = source.replace('cors_preflight_methods = []', 'cors_preflight_methods = ["POST"]')
     source = source.replace('service_exceptions = []', '''service_exceptions = [{name="test", sources=["127.0.0.1/32"], hosts=["127.0.0.1"], methods=["GET"], paths=["/service"], path_prefixes=["/service-prefix"]}]''')
     if role == "validator":
         for old, new in {
@@ -141,6 +151,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             else:
                 raise RuntimeError("nginx did not start")
             if mode == "observe":
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
+                    conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')
+                    assert b'200' in conn.recv(512)
                 cases = [("/challenge?private=do-not-log", None, "challenge", "test_challenge"),
                          ("/deny", None, "deny", "test_deny"),
                          ("/allow", None, "allow", "test_allow"),
@@ -164,6 +177,11 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                         break
                     time.sleep(0.05)
                 assert observed, "observation events did not reach NGINX error log"
+                for _ in range(100):
+                    observed = events(log)
+                    if any(event.get('path') == '/header-casing' for event in observed): break
+                    time.sleep(.05)
+                assert any(event.get('path') == '/header-casing' and event.get('reason') == 'headers_normalized' for event in observed), 'HTTP/1.1 header names were not normalized'
                 for path, data, action, reason in cases:
                     clean_path = path.split("?", 1)[0]
                     matches = [event for event in observed if event.get("path") == clean_path]
@@ -184,6 +202,19 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 assert status == 403, status
                 status, headers, _ = request(base, "/allow")
                 assert status == 200 and "Set-Cookie" in headers, (status, headers)
+                preflight = urllib.request.Request(base + '/any', method='OPTIONS', headers={'Origin': 'https://site.test', 'Access-Control-Request-Method': 'POST', 'User-Agent': 'observation-test'})
+                with urllib.request.urlopen(preflight, timeout=5) as response:
+                    assert response.status == 200
+                bot = urllib.request.Request(base + '/games', headers={'User-Agent': 'ScrapingOWDB/test/1'})
+                with urllib.request.urlopen(bot, timeout=5) as response:
+                    assert response.status == 200
+                for _ in range(100):
+                    recorded = events(work / 'nginx.error.log')
+                    if any(e.get('reason') == 'cors_preflight' for e in recorded) and any(e.get('reason') == 'declared_api_bot' for e in recorded): break
+                    time.sleep(.05)
+                assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'challenge' and e.get('path') == '/challenge' for e in recorded)
+                assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'allow' and e.get('reason') == 'cors_preflight' for e in recorded)
+                assert any(e.get('mode') == 'enforce' and e.get('reason') == 'declared_api_bot' for e in recorded)
         finally:
             process.terminate()
             try:

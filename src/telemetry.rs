@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded as channel_bound
 use serde::Serialize;
 
 use crate::{
-    config::NodeMode,
+    config::{EnforcementMode, NodeMode},
     policy::{Action, Decision},
     token::FlowContext,
 };
@@ -40,6 +40,7 @@ pub struct Observation {
 
 pub struct Context<'a> {
     pub node_mode: NodeMode,
+    pub enforcement_mode: EnforcementMode,
     pub timestamp_unix_ms: u64,
     pub duration_ns: u64,
     pub client_ip: IpAddr,
@@ -66,14 +67,21 @@ impl Observation {
         };
         Self {
             event: "botfilter.decision",
-            mode: "observe",
+            mode: match context.enforcement_mode {
+                EnforcementMode::Observe => "observe",
+                EnforcementMode::Enforce => "enforce",
+            },
             node_mode: match context.node_mode {
                 NodeMode::Standalone => "standalone",
                 NodeMode::Issuer => "issuer",
                 NodeMode::Validator => "validator",
             },
             would_action,
-            actual_action: "allow",
+            actual_action: if context.enforcement_mode == EnforcementMode::Observe {
+                "allow"
+            } else {
+                would_action
+            },
             reason,
             policy_evaluated,
             timestamp_unix_ms: context.timestamp_unix_ms,
@@ -238,6 +246,7 @@ mod tests {
     fn context<'a>(path: &'a str) -> Context<'a> {
         Context {
             node_mode: NodeMode::Validator,
+            enforcement_mode: EnforcementMode::Observe,
             timestamp_unix_ms: 123,
             duration_ns: 456,
             client_ip: "127.0.0.1".parse().unwrap(),
@@ -270,6 +279,20 @@ mod tests {
         assert_eq!(event["would_action"], "error");
         assert_eq!(event["reason"], "policy_error");
         assert_eq!(event["actual_action"], "allow");
+    }
+
+    #[test]
+    fn enforced_decisions_report_the_applied_policy_action() {
+        let decision = Decision {
+            action: Action::Challenge,
+            reason: "risk".into(),
+            policy_evaluated: true,
+        };
+        let mut context = context("/");
+        context.enforcement_mode = EnforcementMode::Enforce;
+        let value = serde_json::to_value(Observation::new(context, Some(&decision), 64)).unwrap();
+        assert_eq!(value["mode"], "enforce");
+        assert_eq!(value["actual_action"], "challenge");
     }
 
     #[test]
