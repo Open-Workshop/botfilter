@@ -175,7 +175,7 @@ pub struct FeedHandle {
 }
 
 impl FeedHandle {
-    pub fn start(config: FeedConfig) -> anyhow::Result<Self> {
+    pub fn start(name: String, config: FeedConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let snapshot = Arc::new(ArcSwapOption::empty());
         let shared = snapshot.clone();
@@ -189,6 +189,7 @@ impl FeedHandle {
                     .timeout_global(Some(Duration::from_millis(config.timeout_ms)))
                     .build()
                     .into();
+                let mut last_fetch_ok = false;
                 loop {
                     let result = agent
                         .get(&config.url)
@@ -203,12 +204,23 @@ impl FeedHandle {
                             parse_feed(&body, config.max_entries)
                         });
                     match result {
-                        Ok(networks) => shared.store(Some(Arc::new(Snapshot {
-                            networks,
-                            updated: Instant::now(),
-                            max_age: Duration::from_secs(config.max_age_seconds),
-                        }))),
-                        Err(error) => eprintln!("botfilter crawler list refresh failed: {error:#}"),
+                        Ok(networks) => {
+                            shared.store(Some(Arc::new(Snapshot {
+                                networks,
+                                updated: Instant::now(),
+                                max_age: Duration::from_secs(config.max_age_seconds),
+                            })));
+                            if !last_fetch_ok {
+                                eprintln!("botfilter crawler list loaded for {name}");
+                            }
+                            last_fetch_ok = true;
+                        }
+                        Err(error) => {
+                            last_fetch_ok = false;
+                            eprintln!(
+                                "botfilter crawler list refresh failed for {name}: {error:#}"
+                            );
+                        }
                     }
                     match receiver.recv_timeout(Duration::from_secs(config.refresh_seconds)) {
                         Err(RecvTimeoutError::Timeout) => {}
@@ -256,14 +268,17 @@ mod tests {
     #[test]
     #[ignore = "requires network access to the official DuckDuckGo list"]
     fn official_duckduckgo_feed_is_refreshed_in_the_background() {
-        let feed = FeedHandle::start(FeedConfig {
-            url: "https://duckduckgo.com/duckduckbot.json".into(),
-            refresh_seconds: 3600,
-            max_age_seconds: 7200,
-            timeout_ms: 5000,
-            max_bytes: 1048576,
-            max_entries: 10000,
-        })
+        let feed = FeedHandle::start(
+            "duckduckgo".into(),
+            FeedConfig {
+                url: "https://duckduckgo.com/duckduckbot.json".into(),
+                refresh_seconds: 3600,
+                max_age_seconds: 7200,
+                timeout_ms: 5000,
+                max_bytes: 1048576,
+                max_entries: 10000,
+            },
+        )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {

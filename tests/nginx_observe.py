@@ -75,7 +75,7 @@ def run_case(temp, upstream_port, role, mode):
       return {action="challenge", reason="test_challenge"}
     end\n''')
     source = (ROOT / "examples/botfilter.toml").read_text()
-    source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "duckduckgo".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
+    source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": work / "policy.lua",
         "../templates/challenge.html": ROOT / "templates/challenge.html",

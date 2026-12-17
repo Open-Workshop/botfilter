@@ -59,7 +59,7 @@ dns_timeout_ms = 3000
 
 [[crawlers.rules]]
 name = "google"
-user_agent_tokens = ["Googlebot", "Google-InspectionTool"]
+user_agent_tokens = ["Googlebot", "Google-InspectionTool", "Storebot-Google"]
 dns_suffixes = ["googlebot.com", "google.com", "googleusercontent.com"]
 networks = []
 
@@ -100,3 +100,56 @@ user_agent_tokens = ["OAI-SearchBot"]
 dns_suffixes = []
 networks = []
 feed = { url = "https://openai.com/searchbot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "apple"
+user_agent_tokens = ["Applebot/"]
+dns_suffixes = ["applebot.apple.com"]
+networks = []
+feed = { url = "https://search.developer.apple.com/applebot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "naver"
+user_agent_tokens = ["Yeti/"]
+dns_suffixes = ["naver.com"]
+networks = []
+feed = { url = "https://searchadvisor.naver.com/doc/naverbot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "seznam"
+user_agent_tokens = ["SeznamBot/"]
+dns_suffixes = []
+networks = []
+feed = { url = "https://search.seznam.cz/ipranges/seznambot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "mojeek"
+user_agent_tokens = ["MojeekBot"]
+dns_suffixes = ["mojeek.com"]
+networks = []
+
+[[crawlers.rules]]
+name = "qwant"
+user_agent_tokens = ["Qwantbot", "QwantBot", "Qwantify"]
+dns_suffixes = ["qwant.com"]
+networks = []
+
+[[crawlers.rules]]
+name = "petal"
+user_agent_tokens = ["PetalBot"]
+dns_suffixes = ["aspiegel.com", "petalsearch.com"]
+networks = []
+
+[[crawlers.rules]]
+name = "perplexity_search"
+user_agent_tokens = ["PerplexityBot/"]
+dns_suffixes = []
+networks = []
+feed = { url = "https://www.perplexity.ai/perplexitybot.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }
+
+[[crawlers.rules]]
+name = "claude_search"
+user_agent_tokens = ["Claude-SearchBot"]
+dns_suffixes = []
+networks = []
+feed = { url = "https://claude.com/crawling/bots.json", refresh_seconds = 3600, max_age_seconds = 86400, timeout_ms = 5000, max_bytes = 1048576, max_entries = 10000 }

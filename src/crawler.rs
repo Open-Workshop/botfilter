@@ -156,7 +156,7 @@ impl CrawlerVerifier {
         let mut snapshots = Vec::new();
         for rule in rules.iter() {
             if let Some(feed) = &rule.feed {
-                let handle = FeedHandle::start(feed.clone())?;
+                let handle = FeedHandle::start(rule.name.clone(), feed.clone())?;
                 snapshots.push(Some(handle.snapshot.clone()));
                 handles.push(handle);
             } else {
@@ -558,6 +558,49 @@ mod tests {
             verifier.status(ip, "Mozilla/5.0 YaBrowser/26.1"),
             CrawlerStatus::NotClaimed
         );
+    }
+
+    #[test]
+    fn example_search_crawlers_recognize_documented_agents() {
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config: crate::config::Config = toml::from_str(
+            &std::fs::read_to_string(project.join("examples/botfilter.toml")).unwrap(),
+        )
+        .unwrap();
+        let mut crawlers = config.crawlers;
+        for rule in &mut crawlers.rules {
+            // Exercise the configured UA matching without network access.
+            rule.networks = vec!["192.0.2.0/24".parse().unwrap()];
+            rule.feed = None;
+        }
+        let verifier = CrawlerVerifier::start(crawlers).unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        for ua in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Mozilla/5.0 (X11; Linux x86_64; Storebot-Google/1.0)",
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+            "Mozilla/5.0 (compatible; YandexComBot/3.0; +http://ya.cc/bots)",
+            "Mozilla/5.0 (compatible; Baiduspider-render/2.0; +http://www.baidu.com/search/spider.html)",
+            "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
+            "Mozilla/5.0 (compatible; OAI-SearchBot/1.4; +https://openai.com/searchbot)",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/605.1.15 (Applebot/0.1; +http://www.apple.com/go/applebot)",
+            "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)",
+            "Mozilla/5.0 (compatible; SeznamBot/4.0; +https://o-seznam.cz/napoveda/vyhledavani/en/seznambot-crawler/)",
+            "Mozilla/5.0 (compatible; MojeekBot/1.0; +https://www.mojeek.com/bot.html)",
+            "Mozilla/5.0 (compatible; Qwantbot-news/2.0; +https://help.qwant.com/bot/)",
+            "Mozilla/5.0 (compatible;PetalBot;+https://webmaster.petalsearch.com/site/petalbot)",
+            "Mozilla/5.0 (compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
+            "Claude-SearchBot",
+        ] {
+            assert_eq!(verifier.status(ip, ua), CrawlerStatus::Verified, "{ua}");
+        }
+        for ua in [
+            "Mozilla/5.0 YaBrowser/26.1",
+            "Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15",
+            "Mozilla/5.0 (compatible; GPTBot/1.2)",
+        ] {
+            assert_eq!(verifier.status(ip, ua), CrawlerStatus::NotClaimed, "{ua}");
+        }
     }
 
     #[test]
