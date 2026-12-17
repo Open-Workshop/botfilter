@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 const CHALLENGE_AAD: &[u8] = b"botfilter/challenge/v1";
 const SESSION_AAD: &[u8] = b"botfilter/session/v2";
 const REDIRECT_AAD: &[u8] = b"botfilter/redirect/v1";
+const FLOW_AAD: &[u8] = b"botfilter/flow/v1";
 const MAX_TOKEN_LEN: usize = 16_384;
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +28,24 @@ struct Ticket {
     user_agent: [u8; 32],
     answer: Answer,
     altcha: Challenge,
+    flow: Option<FlowContext>,
+}
+
+/// A random correlation identifier and the original policy decision. The
+/// encoded form is encrypted, authenticated and bound to the browser UA.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct FlowContext {
+    pub id: String,
+    pub reason: String,
+    pub origin_host: String,
+    pub origin_method: String,
+    pub issued: u64,
+    user_agent: [u8; 32],
+}
+
+pub struct RedirectGrant {
+    pub destination: String,
+    pub flow: Option<FlowContext>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +53,7 @@ struct RedirectTicket {
     issued: u64,
     user_agent: [u8; 32],
     destination: String,
+    flow: Option<FlowContext>,
 }
 
 #[derive(Clone)]
@@ -91,6 +111,7 @@ impl Tokens {
         user_agent: &str,
         answer: Answer,
         now: u64,
+        flow: Option<FlowContext>,
     ) -> anyhow::Result<(String, Challenge)> {
         let expires_at = i64::try_from(
             now.checked_add(self.challenge_ttl)
@@ -110,6 +131,7 @@ impl Tokens {
             user_agent: hash_ua(user_agent),
             answer,
             altcha: altcha.clone(),
+            flow,
         };
         let aad = [CHALLENGE_AAD, self.challenge_instance.as_slice()].concat();
         let sealed = self.seal(&ticket, &aad)?;
@@ -127,6 +149,21 @@ impl Tokens {
         solution: &Solution,
         now: u64,
     ) -> anyhow::Result<String> {
+        let ticket = self.read_ticket(token, user_agent, now)?;
+        ensure!(ticket.answer.verify(points, 0), "invalid CAPTCHA answer");
+        ensure!(
+            verify_solution(VerifySolutionOptions::new(
+                &ticket.altcha,
+                solution,
+                &self.altcha_secret
+            ))?
+            .verified,
+            "invalid ALTCHA solution"
+        );
+        self.issue_session(user_agent, now)
+    }
+
+    fn read_ticket(&self, token: &str, user_agent: &str, now: u64) -> anyhow::Result<Ticket> {
         ensure!(token.len() <= MAX_TOKEN_LEN, "token too large");
         let bytes = URL_SAFE_NO_PAD.decode(token)?;
         ensure!(bytes.len() >= 32 + 24 + 16, "short challenge token");
@@ -141,17 +178,71 @@ impl Tokens {
             bool::from(ticket.user_agent.ct_eq(&hash_ua(user_agent))),
             "user agent mismatch"
         );
-        ensure!(ticket.answer.verify(points, 0), "invalid CAPTCHA answer");
+        Ok(ticket)
+    }
+
+    pub fn ticket_flow(
+        &self,
+        token: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<FlowContext>> {
+        Ok(self.read_ticket(token, user_agent, now)?.flow)
+    }
+
+    pub fn new_flow(
+        &self,
+        reason: &str,
+        host: &str,
+        method: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<FlowContext> {
         ensure!(
-            verify_solution(VerifySolutionOptions::new(
-                &ticket.altcha,
-                solution,
-                &self.altcha_secret
-            ))?
-            .verified,
-            "invalid ALTCHA solution"
+            !reason.is_empty() && reason.len() <= 128 && reason.is_ascii(),
+            "invalid flow reason"
         );
-        self.issue_session(user_agent, now)
+        ensure!(
+            !host.is_empty() && host.len() <= 253 && host.is_ascii(),
+            "invalid flow host"
+        );
+        ensure!(
+            !method.is_empty()
+                && method.len() <= 16
+                && method.bytes().all(|c| c.is_ascii_uppercase()),
+            "invalid flow method"
+        );
+        let mut id = [0u8; 16];
+        OsRng
+            .try_fill_bytes(&mut id)
+            .context("secure random source unavailable")?;
+        Ok(FlowContext {
+            id: URL_SAFE_NO_PAD.encode(id),
+            reason: reason.into(),
+            origin_host: host.into(),
+            origin_method: method.into(),
+            issued: now,
+            user_agent: hash_ua(user_agent),
+        })
+    }
+
+    pub fn seal_flow(&self, flow: &FlowContext) -> anyhow::Result<String> {
+        self.seal(flow, FLOW_AAD)
+    }
+
+    pub fn open_flow(
+        &self,
+        token: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<FlowContext> {
+        let flow: FlowContext = self.open(token, FLOW_AAD)?;
+        check_time(flow.issued, now, self.challenge_ttl)?;
+        ensure!(
+            bool::from(flow.user_agent.ct_eq(&hash_ua(user_agent))),
+            "user agent mismatch"
+        );
+        Ok(flow)
     }
 
     pub fn valid_session(&self, token: &str, user_agent: &str, now: u64) -> bool {
@@ -187,6 +278,7 @@ impl Tokens {
         destination: &str,
         user_agent: &str,
         now: u64,
+        flow: Option<FlowContext>,
     ) -> anyhow::Result<String> {
         ensure!(
             destination.len() <= 8192,
@@ -197,6 +289,7 @@ impl Tokens {
                 issued: now,
                 user_agent: hash_ua(user_agent),
                 destination: destination.into(),
+                flow,
             },
             REDIRECT_AAD,
         )
@@ -208,7 +301,7 @@ impl Tokens {
         user_agent: &str,
         now: u64,
         allowed_origins: &[String],
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<RedirectGrant> {
         let ticket: RedirectTicket = self.open(token, REDIRECT_AAD)?;
         check_time(ticket.issued, now, self.challenge_ttl)?;
         ensure!(
@@ -230,7 +323,10 @@ impl Tokens {
                 .any(|origin| origin.origin() == target.origin()),
             "redirect origin is not allowed"
         );
-        Ok(target.to_string())
+        Ok(RedirectGrant {
+            destination: target.to_string(),
+            flow: ticket.flow,
+        })
     }
 
     fn seal<T: Serialize>(&self, data: &T, aad: &[u8]) -> anyhow::Result<String> {
@@ -312,7 +408,28 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let (ticket, challenge) = tokens.challenge("browser", answer, now).unwrap();
+        let flow = tokens
+            .new_flow("risk", "example.test", "GET", "browser", now)
+            .unwrap();
+        let encoded_flow = tokens.seal_flow(&flow).unwrap();
+        assert_eq!(
+            tokens.open_flow(&encoded_flow, "browser", now).unwrap(),
+            flow
+        );
+        assert!(tokens.open_flow(&encoded_flow, "other", now).is_err());
+        assert!(
+            tokens
+                .open_flow(&encoded_flow, "browser", now + 60)
+                .is_err()
+        );
+        let (ticket, challenge) = tokens
+            .challenge("browser", answer, now, Some(flow.clone()))
+            .unwrap();
+        assert_eq!(
+            tokens.ticket_flow(&ticket, "browser", now).unwrap(),
+            Some(flow)
+        );
+        assert!(tokens.ticket_flow(&ticket, "other", now).is_err());
         let solution = altcha::solve_challenge(altcha::SolveChallengeOptions::new(&challenge))
             .unwrap()
             .unwrap();
@@ -354,16 +471,23 @@ mod tests {
     #[test]
     fn redirect_is_bound_to_agent_expiry_and_allowed_origin() {
         let tokens = Tokens::new(&[8; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
+        let flow = tokens
+            .new_flow("country_cn", "storage.example.test", "GET", "browser", 100)
+            .unwrap();
         let ticket = tokens
-            .redirect_ticket("https://storage.example.test/file?a=1", "browser", 100)
+            .redirect_ticket(
+                "https://storage.example.test/file?a=1",
+                "browser",
+                100,
+                Some(flow.clone()),
+            )
             .unwrap();
         let allowed = vec!["https://storage.example.test".into()];
-        assert_eq!(
-            tokens
-                .resolve_redirect(&ticket, "browser", 101, &allowed)
-                .unwrap(),
-            "https://storage.example.test/file?a=1"
-        );
+        let grant = tokens
+            .resolve_redirect(&ticket, "browser", 101, &allowed)
+            .unwrap();
+        assert_eq!(grant.destination, "https://storage.example.test/file?a=1");
+        assert_eq!(grant.flow, Some(flow));
         assert!(
             tokens
                 .resolve_redirect(&ticket, "other", 101, &allowed)
@@ -389,6 +513,7 @@ mod tests {
                 "https://storage.example.test@evil.example.test/file",
                 "browser",
                 100,
+                None,
             )
             .unwrap();
         assert!(

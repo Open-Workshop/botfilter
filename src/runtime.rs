@@ -15,7 +15,7 @@ use crate::{
     fingerprint,
     geo::GeoDb,
     policy::{Action, CrawlerStatus, Decision, Policy, Request, crawler_decision},
-    token::Tokens,
+    token::{FlowContext, RedirectGrant, Tokens},
 };
 
 pub struct Incoming<'a> {
@@ -77,6 +77,10 @@ impl Runtime {
             "challenge template must contain {{BOTFILTER_PREFIX}}"
         );
         ensure!(
+            html.contains("{{BOTFILTER_FLOW}}"),
+            "challenge template must contain {{BOTFILTER_FLOW}}"
+        );
+        ensure!(
             !fs::read(&config.denied_template)?.is_empty(),
             "denial template is empty"
         );
@@ -101,6 +105,10 @@ impl Runtime {
         ensure!(
             challenge_html.contains("{{BOTFILTER_PREFIX}}"),
             "challenge template must contain {{BOTFILTER_PREFIX}}"
+        );
+        ensure!(
+            challenge_html.contains("{{BOTFILTER_FLOW}}"),
+            "challenge template must contain {{BOTFILTER_FLOW}}"
         );
         let challenge_html = challenge_html.replace("{{BOTFILTER_PREFIX}}", &config.route_prefix);
         let denied_html =
@@ -284,6 +292,7 @@ impl Runtime {
         original_uri: &str,
         user_agent: &str,
         now: u64,
+        flow: Option<FlowContext>,
     ) -> anyhow::Result<String> {
         ensure!(
             self.config.node_mode == NodeMode::Validator,
@@ -305,7 +314,7 @@ impl Runtime {
         );
         let ticket = self
             .tokens
-            .redirect_ticket(parsed.as_str(), user_agent, now)?;
+            .redirect_ticket(parsed.as_str(), user_agent, now, flow)?;
         let issuer = parse_origin(&self.config.issuer_origin)?;
         Ok(format!(
             "{}{}/page?return_token={}",
@@ -320,7 +329,7 @@ impl Runtime {
         ticket: &str,
         user_agent: &str,
         now: u64,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<RedirectGrant> {
         ensure!(
             self.config.node_mode == NodeMode::Issuer,
             "redirect tickets are accepted only by an issuer"
@@ -349,6 +358,7 @@ impl Runtime {
         user_agent: &str,
         now: u64,
         return_to: Option<String>,
+        flow: Option<FlowContext>,
     ) -> anyhow::Result<Option<ChallengeResponse>> {
         let Some(pool) = &self.captchas else {
             anyhow::bail!("validator cannot issue challenges")
@@ -356,7 +366,9 @@ impl Runtime {
         let Some(prepared) = pool.try_take() else {
             return Ok(None);
         };
-        let (ticket, altcha) = self.tokens.challenge(user_agent, prepared.answer, now)?;
+        let (ticket, altcha) = self
+            .tokens
+            .challenge(user_agent, prepared.answer, now, flow)?;
         Ok(Some(ChallengeResponse {
             ticket,
             altcha,
@@ -495,7 +507,10 @@ mod tests {
         assert!(!decision.policy_evaluated);
         let deadline = Instant::now() + Duration::from_secs(10);
         let challenge = loop {
-            if let Some(challenge) = runtime.challenge(public.user_agent, now, None).unwrap() {
+            if let Some(challenge) = runtime
+                .challenge(public.user_agent, now, None, None)
+                .unwrap()
+            {
                 break challenge;
             }
             assert!(Instant::now() < deadline, "CAPTCHA preparation timed out");

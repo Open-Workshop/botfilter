@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::{
     config::NodeMode,
     policy::{Action, Decision},
+    token::FlowContext,
 };
 
 #[derive(Debug, Serialize)]
@@ -94,9 +95,58 @@ fn bounded(value: &str, max_bytes: usize) -> String {
     value[..end].to_owned()
 }
 
+#[derive(Debug, Serialize)]
+pub struct FunnelEvent {
+    event: &'static str,
+    mode: &'static str,
+    node_mode: &'static str,
+    flow_id: String,
+    reason: String,
+    origin_host: String,
+    origin_method: String,
+    timestamp_unix_ms: u64,
+    challenge_ttl_seconds: u64,
+    outcome_detail: Option<&'static str>,
+}
+
+impl FunnelEvent {
+    pub fn new(
+        event: &'static str,
+        flow: &FlowContext,
+        node_mode: NodeMode,
+        timestamp_unix_ms: u64,
+        challenge_ttl_seconds: u64,
+        outcome_detail: Option<&'static str>,
+    ) -> Self {
+        Self {
+            event,
+            mode: "enforce",
+            node_mode: match node_mode {
+                NodeMode::Standalone => "standalone",
+                NodeMode::Issuer => "issuer",
+                NodeMode::Validator => "validator",
+            },
+            flow_id: flow.id.clone(),
+            reason: flow.reason.clone(),
+            origin_host: flow.origin_host.clone(),
+            origin_method: flow.origin_method.clone(),
+            timestamp_unix_ms,
+            challenge_ttl_seconds,
+            outcome_detail,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Event {
+    Decision(Observation),
+    Funnel(FunnelEvent),
+}
+
 /// No file or network IO is performed by the request-handling thread.
 pub struct ObservationSink {
-    sender: Sender<Observation>,
+    sender: Sender<Event>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -122,8 +172,16 @@ impl ObservationSink {
     }
 
     pub fn record(&self, observation: Observation) {
+        self.record_event(Event::Decision(observation));
+    }
+
+    pub fn record_funnel(&self, event: FunnelEvent) {
+        self.record_event(Event::Funnel(event));
+    }
+
+    fn record_event(&self, event: Event) {
         if matches!(
-            self.sender.try_send(observation),
+            self.sender.try_send(event),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
         ) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +189,7 @@ impl ObservationSink {
     }
 }
 
-fn bounded_channel(capacity: usize) -> (Sender<Observation>, Receiver<Observation>) {
+fn bounded_channel(capacity: usize) -> (Sender<Event>, Receiver<Event>) {
     channel_bounded(capacity)
 }
 
@@ -142,7 +200,7 @@ fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Res
 }
 
 fn write_observations<W: Write>(
-    receiver: Receiver<Observation>,
+    receiver: Receiver<Event>,
     dropped: Arc<AtomicU64>,
     interval: Duration,
     mut writer: W,
@@ -225,7 +283,9 @@ mod tests {
         sink.record(Observation::new(context("/first"), None, 64));
         sink.record(Observation::new(context("/second"), None, 64));
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
-        assert_eq!(receiver.try_recv().unwrap().path, "/first");
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Event::Decision(event) if event.path == "/first")
+        );
     }
 
     #[test]

@@ -48,6 +48,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
     storage = f"https://storage.bf.test:{ports[1]}"
     wsl_address = subprocess.check_output(["hostname", "-I"], text=True).split()[0] if os.environ.get("BOTFILTER_BROWSER_TEST") == "1" else None
     processes = []
+    logs = []
     try:
         for index, (mode, public) in enumerate((("issuer", issuer), ("validator", storage))):
             work = temp / mode; work.mkdir(); (work / "logs").mkdir(); (work / "mod").mkdir(); (work / "mod/1").write_text("ok")
@@ -79,14 +80,16 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
 }}
 '''
             (work / "nginx.conf").write_text(config)
-            processes.append(subprocess.Popen([str(nginx), "-p", str(work), "-c", str(work / "nginx.conf")], stderr=subprocess.PIPE))
+            output = (work / 'nginx.log').open('wb')
+            logs.append(output)
+            processes.append(subprocess.Popen([str(nginx), "-p", str(work), "-c", str(work / "nginx.conf")], stderr=output))
         for process, url in zip(processes, (issuer, storage)):
             for _ in range(100):
                 try:
                     with open_url(url + "/mod/1") as response: assert response.read() == b"ok"
                     break
                 except (OSError, urllib.error.URLError):
-                    if process.poll() is not None: raise RuntimeError(process.stderr.read().decode())
+                    if process.poll() is not None: raise RuntimeError('NGINX exited while starting')
                     time.sleep(0.05)
             else: raise RuntimeError("nginx did not start")
         with open_url(issuer + "/mod/1") as response:
@@ -102,7 +105,13 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert error.code == 302
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
-        with open_url(location) as response: assert "Проверим, что вы человек" in response.read().decode()
+        with open_url(location) as response:
+            page = response.read().decode()
+            assert "Проверим, что вы человек" in page
+        context = re.search(r'<meta name="botfilter-flow" content="([A-Za-z0-9_-]+)">', page)
+        assert context
+        with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Flow': context.group(1)}) as response:
+            assert response.status == 204
         try:
             open_url(storage + "/mod/1?download=1", data=b"upload", headers=suspicious)
             raise AssertionError("unsafe request bypassed required validation")
@@ -141,11 +150,33 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         if os.environ.get("BOTFILTER_BROWSER_TEST") == "1":
             script = subprocess.check_output(["wslpath", "-w", str(root / "web/test_browser.mjs")], text=True).strip()
             subprocess.run([os.environ.get("BOTFILTER_WINDOWS_NODE", "/mnt/c/Program Files/nodejs/node.exe"), script, issuer, storage, str(helper), str(temp / "secret"), os.environ.get("BOTFILTER_BROWSER_EXE", ""), wsl_address], check=True, timeout=60)
-        print("Two NGINX servers share sessions and validate storage return destinations")
+        def funnel_events(mode):
+            result = []
+            for line in (temp / mode / 'nginx.log').read_text(errors='replace').splitlines():
+                try: value = json.loads(line)
+                except ValueError: continue
+                if value.get('event', '').startswith('botfilter.challenge_'): result.append(value)
+            return result
+        for _ in range(100):
+            issued = funnel_events('issuer')
+            offered = funnel_events('validator')
+            passed = [event for event in issued if event['event'] == 'botfilter.challenge_passed']
+            if passed and any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == passed[0]['flow_id'] for event in offered): break
+            time.sleep(.05)
+        assert passed
+        flow_id = passed[0]['flow_id']
+        assert any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == flow_id for event in offered)
+        assert any(event['event'] == 'botfilter.challenge_viewed' and event['flow_id'] == flow_id for event in issued)
+        assert any(event['event'] == 'botfilter.challenge_issued' and event['flow_id'] == flow_id for event in issued)
+        assert all(event['reason'] == passed[0]['reason'] and event['origin_host'] == passed[0]['origin_host'] for event in offered + issued if event.get('flow_id') == flow_id)
+        print("Two NGINX servers share sessions, validate redirects, and correlate the challenge outcome")
     finally:
         for process in processes: process.terminate()
         for process in processes:
             try: process.wait(timeout=5)
             except subprocess.TimeoutExpired: process.kill(); process.wait(); raise RuntimeError("nginx did not shut down")
+        for output in logs: output.close()
         if sys.exc_info()[0]:
-            for process in processes: print(process.stderr.read().decode(), file=sys.stderr)
+            for mode in ('issuer', 'validator'):
+                path = temp / mode / 'nginx.log'
+                if path.exists(): print(path.read_text(errors='replace'), file=sys.stderr)

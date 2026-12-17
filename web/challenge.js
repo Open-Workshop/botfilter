@@ -1,6 +1,7 @@
 import { solve } from './altcha.js';
 
 const endpoint = new URL('.', document.currentScript.src);
+const flow = document.querySelector('meta[name="botfilter-flow"]')?.content || '';
 const status = document.getElementById('status');
 const image = document.getElementById('captcha-image');
 const frame = document.getElementById('captcha-frame');
@@ -15,10 +16,15 @@ let returnTo;
 function show(message) { status.textContent = message; }
 function update() { button.disabled = !ticket || !solution || choices.length === 0; }
 
+if (flow) {
+  // This confirms that the page script ran; it cannot prove that a person saw it.
+  fetch(new URL('shown', endpoint), { headers: { 'X-Botfilter-Flow': flow }, credentials: 'same-origin', cache: 'no-store', keepalive: true }).catch(() => {});
+}
+
 async function getChallenge(url) {
   let retries;
   for (;;) {
-    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetch(url, { headers: flow ? { 'X-Botfilter-Flow': flow } : {}, credentials: 'same-origin', cache: 'no-store' });
     if (response.status !== 503) return response;
     const policy = await response.json();
     if (!Number.isInteger(policy.retry_attempts) || policy.retry_attempts < 0 || policy.retry_attempts > 10 ||

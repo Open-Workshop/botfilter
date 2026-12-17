@@ -1,0 +1,110 @@
+"""Exercise correlated CAPTCHA events against isolated NGINX and real challenges."""
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+root = pathlib.Path(__file__).resolve().parents[1]
+nginx = pathlib.Path(os.environ['BOTFILTER_NGINX']).resolve()
+module = pathlib.Path(os.environ['BOTFILTER_MODULE']).resolve()
+helper = pathlib.Path(os.environ['BOTFILTER_TEST_HELPER']).resolve()
+ua = 'FunnelTest/1.0'
+
+def request(base, path, *, data=None, headers=None):
+    req = urllib.request.Request(base + path, data=data, headers={'User-Agent': ua, **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, error.read()
+
+def events(path):
+    result = []
+    for line in path.read_text(errors='replace').splitlines():
+        try: value = json.loads(line)
+        except ValueError: continue
+        if value.get('event', '').startswith('botfilter.challenge_'): result.append(value)
+    return result
+
+with tempfile.TemporaryDirectory(prefix='botfilter-funnel-') as name:
+    temp = pathlib.Path(name)
+    (temp / 'logs').mkdir()
+    (temp / 'secret').write_bytes(os.urandom(32))
+    (temp / 'policy.lua').write_text('return function(r) if r.stage == "verification" then return {action="allow", reason="passed"} end return {action="challenge", reason="risk_test"} end\n')
+    source = (root / 'examples/botfilter.toml').read_text()
+    source = source.split('\n[[crawlers.rules]]')[0] + '\nrules = []\n'
+    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
+    source = source.replace('captcha_pool_size = 32', 'captcha_pool_size = 2').replace('captcha_workers = 2', 'captcha_workers = 1')
+    for old, new in {
+        'policy.lua': temp / 'policy.lua', '../templates/challenge.html': root / 'templates/challenge.html',
+        '../templates/denied.html': root / 'templates/denied.html', '../assets/challenge.js': root / 'assets/challenge.js',
+        'GeoLite2-Country.mmdb': root / 'tests/fixtures/GeoIP2-City-Test.mmdb', 'GeoLite2-ASN.mmdb': root / 'tests/fixtures/GeoLite2-ASN-Test.mmdb', 'secret.key': temp / 'secret',
+    }.items(): source = source.replace('"' + old + '"', json.dumps(str(new)))
+    (temp / 'botfilter.toml').write_text(source)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    (temp / 'nginx.conf').write_text(f'''
+load_module "{module}";
+daemon off; master_process on; worker_processes 2;
+error_log "{temp}/error.log" notice; pid "{temp}/nginx.pid";
+thread_pool botfilter threads=2 max_queue=32;
+events {{ worker_connections 128; }}
+http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/botfilter.toml";
+  server {{ listen 127.0.0.1:{port}; root "{temp}"; }} }}
+''')
+    subprocess.run([str(nginx), '-t', '-p', str(temp), '-c', str(temp / 'nginx.conf')], check=True, capture_output=True)
+    process = subprocess.Popen([str(nginx), '-p', str(temp), '-c', str(temp / 'nginx.conf')], stderr=subprocess.DEVNULL)
+    base = f'http://127.0.0.1:{port}'
+    try:
+        for _ in range(100):
+            try: status, _, page = request(base, '/mod/1'); break
+            except OSError:
+                if process.poll() is not None: raise RuntimeError('NGINX exited')
+                time.sleep(.05)
+        assert status == 403
+        match = re.search(rb'<meta name="botfilter-flow" content="([A-Za-z0-9_-]+)">', page)
+        assert match and b'risk_test' not in page
+        flow = match.group(1).decode()
+        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 204
+        for _ in range(100):
+            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow})
+            if status == 200: break
+            assert status == 503
+            time.sleep(.05)
+        assert status == 200
+        challenge = json.loads(body)
+        points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
+        solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
+        body = {'ticket': challenge['ticket'], 'points': [{'x': 65535, 'y': 65535}], 'solution': solution, 'browser_signals': {'webdriver': False, 'languages': 2}}
+        status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        assert status == 403
+        body['points'] = points
+        status, headers, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        assert status == 200 and 'Set-Cookie' in headers
+        status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        assert status == 403
+        status, _, abandoned_page = request(base, '/mod/2')
+        assert status == 403 and b'botfilter-flow' in abandoned_page
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            observed = events(temp / 'error.log')
+            if sum(e['event'] == 'botfilter.challenge_failed' for e in observed) >= 2 and sum(e['event'] == 'botfilter.challenge_offered' for e in observed) >= 2 and any(e['event'] == 'botfilter.challenge_passed' for e in observed): break
+            time.sleep(.05)
+        kinds = ('challenge_offered', 'challenge_page_response', 'challenge_viewed', 'challenge_issued', 'challenge_failed', 'challenge_passed')
+        passed = next(e for e in observed if e['event'] == 'botfilter.challenge_passed')
+        linked = [e for e in observed if e.get('flow_id') == passed['flow_id']]
+        for kind in kinds: assert any(e['event'] == 'botfilter.' + kind for e in linked), (kind, linked)
+        assert all(e['reason'] == 'risk_test' and e['origin_method'] == 'GET' for e in linked)
+        assert len({e['flow_id'] for e in observed if e['event'] == 'botfilter.challenge_offered'}) == 2
+        assert challenge['ticket'] not in json.dumps(observed) and flow not in json.dumps(observed)
+        print('CAPTCHA offered/viewed/issued/failed/passed events correlate; incomplete flow stays distinct')
+    finally:
+        process.terminate()
+        try: process.wait(timeout=8)
+        except subprocess.TimeoutExpired: process.kill(); process.wait()
