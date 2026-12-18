@@ -52,8 +52,7 @@ thread_pool botfilter threads=2 max_queue=32;
 events {{ worker_connections 128; }}
 http {{
   access_log off; botfilter_config "{work}/botfilter.toml";
-  map_hash_bucket_size 128;
-  map "$ssl_client_verify:$ssl_client_fingerprint" $botfilter_trusted_device {{ default 0; "SUCCESS:{fingerprint}" 1; }}
+  map "$ssl_client_verify:$ssl_client_fingerprint" $botfilter_trusted_device {{ default 0; "~^SUCCESS:{fingerprint}$" 1; }}
   server {{ listen 127.0.0.1:{port} ssl; root "{work}";
     ssl_certificate "{work}/server.crt"; ssl_certificate_key "{work}/server.key";
     ssl_client_certificate "{work}/client-ca.pem"; ssl_verify_client optional;
