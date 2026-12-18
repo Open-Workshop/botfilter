@@ -9,10 +9,6 @@ return function(request)
         if request.webdriver then return { action = "deny", reason = "webdriver" } end
         return { action = "allow", reason = "verification_signals" }
     end
-    -- This is a geographic IP classification, not a person's nationality.
-    if request.country == "CN" then
-        return { action = "challenge", reason = "country_cn" }
-    end
     local score = 0
     local reasons = {}
     local function add(points, reason)

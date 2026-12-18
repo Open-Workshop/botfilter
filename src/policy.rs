@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn example_policy_challenges_chinese_ips_but_preserves_search_exemptions() {
+    fn example_policy_treats_chinese_ips_like_other_countries() {
         let script = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/policy.lua"),
         )
@@ -372,8 +372,12 @@ mod tests {
             CrawlerStatus::NotClaimed,
         );
         req.country = Some("CN");
-        assert_eq!(policy.decide(&req).unwrap().reason, "country_cn");
+        req.asn = None;
+        req.header_names = &["accept-language", "sec-fetch-mode"];
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+        req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
         assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
+        req.fingerprint = crate::fingerprint::assess(req.user_agent, None);
         req.crawler = CrawlerStatus::Verified;
         assert_eq!(policy.decide(&req).unwrap().reason, "crawler_verified");
         req.crawler = CrawlerStatus::Pending;
