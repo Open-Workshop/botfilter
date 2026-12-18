@@ -15,10 +15,11 @@ use ngx::{
     ffi::{
         NGX_CONF_TAKE1, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
         NGX_LOG_EMERG, NGX_PROCESS_HELPER, ngx_array_push, ngx_command_t, ngx_conf_t, ngx_cycle_t,
-        ngx_event_t, ngx_http_finalize_request, ngx_http_handler_pt, ngx_http_module_t,
-        ngx_http_phases_NGX_HTTP_ACCESS_PHASE, ngx_http_read_client_request_body,
-        ngx_http_request_t, ngx_int_t, ngx_log_t, ngx_module_t, ngx_shm_zone_t, ngx_str_t,
-        ngx_thread_pool_get, ngx_thread_pool_t, ngx_thread_task_alloc, ngx_thread_task_post,
+        ngx_event_t, ngx_hash_key, ngx_http_finalize_request, ngx_http_get_variable,
+        ngx_http_handler_pt, ngx_http_module_t, ngx_http_phases_NGX_HTTP_ACCESS_PHASE,
+        ngx_http_read_client_request_body, ngx_http_request_t, ngx_int_t, ngx_log_t, ngx_module_t,
+        ngx_shm_zone_t, ngx_str_t, ngx_thread_pool_get, ngx_thread_pool_t, ngx_thread_task_alloc,
+        ngx_thread_task_post,
     },
     http::{self, HTTPStatus, HttpModule, HttpModuleMainConf, NgxHttpCoreModule},
     ngx_conf_log_error, ngx_string,
@@ -309,6 +310,25 @@ fn render_challenge(runtime: &Runtime, flow: Option<&FlowContext>) -> anyhow::Re
     crate::challenge_page::render(&runtime.challenge_html, &encoded)
 }
 
+/// This variable is computed by NGINX configuration from a verified TLS client
+/// certificate. It is not read from an HTTP header supplied by the client.
+fn trusted_device(request: &mut http::Request) -> bool {
+    let name = b"botfilter_trusted_device";
+    let mut variable = ngx_str_t {
+        len: name.len(),
+        data: name.as_ptr().cast_mut(),
+    };
+    let key = unsafe { ngx_hash_key(variable.data, variable.len) };
+    let value = unsafe { ngx_http_get_variable(request.into(), &mut variable, key) };
+    let Some(value) = (unsafe { value.as_ref() }) else {
+        return false;
+    };
+    value.not_found() == 0
+        && value.len() == 1
+        && !value.data.is_null()
+        && unsafe { *value.data == b'1' }
+}
+
 fn handle(request: &mut http::Request) -> Status {
     let started = Instant::now();
     let path = match request.path().to_str() {
@@ -339,6 +359,7 @@ fn handle(request: &mut http::Request) -> Status {
             return HTTPStatus::SERVICE_UNAVAILABLE.into();
         };
         let runtime = &worker.runtime;
+        let trusted = trusted_device(request);
         let host = header(request, "host").unwrap_or("");
         if !runtime.config().monitors_host(host) {
             return Status::NGX_DECLINED;
@@ -442,7 +463,9 @@ fn handle(request: &mut http::Request) -> Status {
             session: cookie.as_deref(),
             now,
         };
-        let decision = if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
+        let decision = if trusted {
+            Ok(Decision { action: Action::Allow, reason: "trusted_device".into(), policy_evaluated: false })
+        } else if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
             Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
         } else if runtime.config().cors_preflight_allowed(host, &method, header(request, "origin"), header(request, "access-control-request-method")) {
             Ok(Decision { action: Action::Allow, reason: "cors_preflight".into(), policy_evaluated: false })
