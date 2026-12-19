@@ -20,6 +20,8 @@ const CHALLENGE_AAD: &[u8] = b"botfilter/challenge/v1";
 const SESSION_AAD: &[u8] = b"botfilter/session/v2";
 const REDIRECT_AAD: &[u8] = b"botfilter/redirect/v1";
 const FLOW_AAD: &[u8] = b"botfilter/flow/v1";
+const BROWSER_CHECK_AAD: &[u8] = b"botfilter/browser-check/v1";
+const BROWSER_RESULT_AAD: &[u8] = b"botfilter/browser-result/v1";
 const MAX_TOKEN_LEN: usize = 16_384;
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +43,27 @@ pub struct FlowContext {
     pub origin_method: String,
     pub issued: u64,
     user_agent: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_check: Option<BrowserCheckContext>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct BrowserCheckContext {
+    pub country: Option<String>,
+    pub asn: Option<u32>,
+    pub direct: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BrowserTicket {
+    flow: FlowContext,
+    issuer_host: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BrowserResult {
+    flow: FlowContext,
+    signals: crate::policy::BrowserCheckSignals,
 }
 
 pub struct RedirectGrant {
@@ -223,6 +246,7 @@ impl Tokens {
             origin_method: method.into(),
             issued: now,
             user_agent: hash_ua(user_agent),
+            browser_check: None,
         })
     }
 
@@ -238,6 +262,75 @@ impl Tokens {
     ) -> anyhow::Result<FlowContext> {
         let flow: FlowContext = self.open(token, FLOW_AAD)?;
         check_time(flow.issued, now, self.challenge_ttl)?;
+        ensure!(
+            bool::from(flow.user_agent.ct_eq(&hash_ua(user_agent))),
+            "user agent mismatch"
+        );
+        Ok(flow)
+    }
+
+    pub fn seal_browser_check(
+        &self,
+        flow: &FlowContext,
+        issuer_host: &str,
+    ) -> anyhow::Result<String> {
+        ensure!(flow.browser_check.is_some(), "not a browser check");
+        let aad = [BROWSER_CHECK_AAD, self.challenge_instance.as_slice()].concat();
+        self.seal(
+            &BrowserTicket {
+                flow: flow.clone(),
+                issuer_host: issuer_host.into(),
+            },
+            &aad,
+        )
+    }
+
+    pub fn open_browser_check(
+        &self,
+        ticket: &str,
+        host: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<FlowContext> {
+        let aad = [BROWSER_CHECK_AAD, self.challenge_instance.as_slice()].concat();
+        let ticket: BrowserTicket = self.open(ticket, &aad)?;
+        ensure!(ticket.issuer_host == host, "browser check host mismatch");
+        self.validate_browser_flow(ticket.flow, user_agent, now)
+    }
+
+    pub fn seal_browser_result(
+        &self,
+        flow: &FlowContext,
+        signals: &crate::policy::BrowserCheckSignals,
+    ) -> anyhow::Result<String> {
+        ensure!(flow.browser_check.is_some(), "not a browser check");
+        self.seal(
+            &BrowserResult {
+                flow: flow.clone(),
+                signals: signals.clone(),
+            },
+            BROWSER_RESULT_AAD,
+        )
+    }
+
+    pub fn open_browser_result(
+        &self,
+        token: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<FlowContext> {
+        let result: BrowserResult = self.open(token, BROWSER_RESULT_AAD)?;
+        self.validate_browser_flow(result.flow, user_agent, now)
+    }
+
+    fn validate_browser_flow(
+        &self,
+        flow: FlowContext,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<FlowContext> {
+        check_time(flow.issued, now, self.challenge_ttl)?;
+        ensure!(flow.browser_check.is_some(), "not a browser check");
         ensure!(
             bool::from(flow.user_agent.ct_eq(&hash_ua(user_agent))),
             "user agent mismatch"
@@ -521,5 +614,58 @@ mod tests {
                 .resolve_redirect(&bad, "browser", 101, &allowed)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn browser_check_cookies_and_tickets_have_separate_purposes() {
+        let tokens = Tokens::new(&[8; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
+        let mut flow = tokens
+            .new_flow("risk", "site.test", "GET", "browser", 100)
+            .unwrap();
+        flow.browser_check = Some(BrowserCheckContext {
+            country: Some("CN".into()),
+            asn: None,
+            direct: true,
+        });
+        let ticket = tokens.seal_browser_check(&flow, "issuer.test").unwrap();
+        assert_eq!(
+            tokens
+                .open_browser_check(&ticket, "issuer.test", "browser", 101)
+                .unwrap(),
+            flow
+        );
+        assert!(
+            tokens
+                .open_browser_check(&ticket, "other.test", "browser", 101)
+                .is_err()
+        );
+        assert!(
+            tokens
+                .open_browser_check(&ticket, "issuer.test", "other", 101)
+                .is_err()
+        );
+        assert!(
+            tokens
+                .open_browser_check(&ticket, "issuer.test", "browser", 160)
+                .is_err()
+        );
+        let signals = crate::policy::BrowserCheckSignals {
+            webdriver: false,
+            languages: 1,
+            screen_width: 1600,
+            screen_height: 1600,
+        };
+        let result = tokens.seal_browser_result(&flow, &signals).unwrap();
+        assert_eq!(
+            tokens.open_browser_result(&result, "browser", 101).unwrap(),
+            flow
+        );
+        assert!(!tokens.valid_session(&result, "browser", 101));
+        assert!(
+            tokens
+                .open_browser_check(&result, "issuer.test", "browser", 101)
+                .is_err()
+        );
+        assert!(tokens.open_browser_result(&ticket, "browser", 101).is_err());
     }
 }

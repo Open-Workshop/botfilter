@@ -57,6 +57,7 @@ impl Observation {
             Some(decision) => (
                 match decision.action {
                     Action::Allow => "allow",
+                    Action::Check => "check",
                     Action::Challenge => "challenge",
                     Action::Deny => "deny",
                 },
@@ -114,7 +115,7 @@ pub struct FunnelEvent {
     origin_method: String,
     timestamp_unix_ms: u64,
     challenge_ttl_seconds: u64,
-    outcome_detail: Option<&'static str>,
+    outcome_detail: Option<String>,
 }
 
 impl FunnelEvent {
@@ -124,7 +125,7 @@ impl FunnelEvent {
         node_mode: NodeMode,
         timestamp_unix_ms: u64,
         challenge_ttl_seconds: u64,
-        outcome_detail: Option<&'static str>,
+        outcome_detail: Option<&str>,
     ) -> Self {
         Self {
             event,
@@ -140,7 +141,7 @@ impl FunnelEvent {
             origin_method: flow.origin_method.clone(),
             timestamp_unix_ms,
             challenge_ttl_seconds,
-            outcome_detail,
+            outcome_detail: outcome_detail.map(str::to_owned),
         }
     }
 }

@@ -1,6 +1,8 @@
 # Paths are relative to this file. Supply real databases, templates and secret.
 policy_file = "policy.lua"
 challenge_template = "../templates/challenge.html"
+browser_check_template = "../templates/browser-check.html"
+browser_check_script = "../assets/browser-check.js"
 denied_template = "../templates/denied.html"
 browser_script = "../assets/challenge.js"
 route_prefix = "/__botfilter"

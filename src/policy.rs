@@ -4,7 +4,11 @@ use std::{cell::Cell, net::IpAddr, rc::Rc};
 
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, VmState};
 
-use crate::fingerprint::{Browser, Fingerprint, HintMatch};
+use crate::{
+    fingerprint::{Browser, Fingerprint, HintMatch},
+    token::BrowserCheckContext,
+};
+use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CrawlerStatus {
@@ -19,6 +23,7 @@ pub enum CrawlerStatus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Allow,
+    Check,
     Challenge,
     Deny,
 }
@@ -54,8 +59,18 @@ pub struct Request<'a> {
     pub header_names_truncated: bool,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
+    pub direct: bool,
     pub crawler: CrawlerStatus,
     pub has_valid_session: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserCheckSignals {
+    pub webdriver: bool,
+    pub languages: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 
 /// A policy VM belongs to one worker thread; it is not shared with background
@@ -106,13 +121,13 @@ impl Policy {
         // cannot observe another request by retaining a previous input table.
         let factory: Function = lua.load(r#"
             return function(policy)
-              return function(ip, path, method, ua, version, names_text, truncated, headers, country, asn, browser, hint)
+              return function(ip, path, method, ua, version, names_text, truncated, headers, country, asn, browser, hint, direct)
                 local names = {}
                 for name in string.gmatch(names_text, '[^,]+') do names[#names + 1] = string.lower(name) end
                 return policy({ stage='request', ip=ip, path=path, method=method,
                   user_agent=ua, http_version=version, header_names=names,
                   header_names_truncated=truncated, http_headers=headers, country=country,
-                  asn=asn, browser=browser, client_hint=hint })
+                  asn=asn, browser=browser, client_hint=hint, direct=direct })
               end
             end
         "#).set_name("botfilter request adapter").eval()?;
@@ -164,6 +179,7 @@ impl Policy {
                 HintMatch::Mismatch => "mismatch",
                 HintMatch::Unknown => "unknown",
             },
+            request.direct,
         ))?;
         Self::parse_decision(result)
     }
@@ -183,6 +199,26 @@ impl Policy {
         self.call(input)
     }
 
+    pub fn decide_browser_check(
+        &self,
+        user_agent: &str,
+        context: &BrowserCheckContext,
+        signals: &BrowserCheckSignals,
+    ) -> mlua::Result<Decision> {
+        self.ticks.set(0);
+        let input = self.lua.create_table()?;
+        input.set("stage", "browser_check")?;
+        input.set("user_agent", user_agent)?;
+        input.set("country", context.country.as_deref())?;
+        input.set("asn", context.asn)?;
+        input.set("direct", context.direct)?;
+        input.set("webdriver", signals.webdriver)?;
+        input.set("languages", signals.languages)?;
+        input.set("screen_width", signals.screen_width)?;
+        input.set("screen_height", signals.screen_height)?;
+        self.call(input)
+    }
+
     fn call(&self, input: Table) -> mlua::Result<Decision> {
         let result: Table = self.function.call(input)?;
         Self::parse_decision(result)
@@ -198,6 +234,7 @@ impl Policy {
         }
         let action = match action.as_str() {
             "allow" => Action::Allow,
+            "check" => Action::Check,
             "challenge" => Action::Challenge,
             "deny" => Action::Deny,
             _ => {
@@ -267,6 +304,7 @@ mod tests {
             header_names_truncated: false,
             country: Some("RU"),
             asn: Some(64500),
+            direct: false,
             crawler,
             has_valid_session: false,
         }
@@ -376,7 +414,7 @@ mod tests {
         req.header_names = &["accept-language", "sec-fetch-mode"];
         assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
         req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
-        assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
         req.fingerprint = crate::fingerprint::assess(req.user_agent, None);
         req.crawler = CrawlerStatus::Verified;
         assert_eq!(policy.decide(&req).unwrap().reason, "crawler_verified");
@@ -403,6 +441,60 @@ mod tests {
         assert_eq!(
             policy.decide_browser("browser", false, 2).unwrap().action,
             Action::Allow
+        );
+    }
+
+    #[test]
+    fn example_uses_browser_check_before_captcha() {
+        let script = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/policy.lua"),
+        )
+        .unwrap();
+        let policy = Policy::new(&script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
+        let mut req = request(
+            "Mozilla/5.0 Chrome/140.0 Safari/537.36",
+            "/mod/1",
+            CrawlerStatus::NotClaimed,
+        );
+        req.country = Some("CN");
+        req.direct = true;
+        req.asn = None;
+        req.header_names = &["accept-language", "sec-fetch-mode"];
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+        let context = BrowserCheckContext {
+            country: Some("CN".into()),
+            asn: None,
+            direct: true,
+        };
+        let mut signals = BrowserCheckSignals {
+            webdriver: false,
+            languages: 2,
+            screen_width: 1600,
+            screen_height: 1600,
+        };
+        assert_eq!(
+            policy
+                .decide_browser_check(req.user_agent, &context, &signals)
+                .unwrap()
+                .action,
+            Action::Challenge
+        );
+        signals.screen_width = 1920;
+        signals.screen_height = 1080;
+        assert_eq!(
+            policy
+                .decide_browser_check(req.user_agent, &context, &signals)
+                .unwrap()
+                .action,
+            Action::Allow
+        );
+        signals.webdriver = true;
+        assert_eq!(
+            policy
+                .decide_browser_check(req.user_agent, &context, &signals)
+                .unwrap()
+                .action,
+            Action::Challenge
         );
     }
 

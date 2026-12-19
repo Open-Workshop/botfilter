@@ -21,9 +21,24 @@ try {
     if (challengeRequests === 1) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ retry_attempts: 2, retry_ms: 100 }) });
     else await route.continue();
   });
+  const directPage = await context.newPage();
+  const automatic = directPage.waitForResponse(response => response.url() === issuer + '/__botfilter/browser-check' && response.status() === 200);
+  await directPage.goto(storage + '/mod/1?download=1', { waitUntil: 'domcontentloaded' });
+  await automatic;
+  await directPage.waitForURL(storage + '/mod/1?download=1');
+  if ((await directPage.locator('body').innerText()).trim() !== 'ok') throw new Error('Automatic browser check did not continue to storage');
+  await directPage.close();
+  await context.clearCookies();
+  // The explicit CAPTCHA path is also exercised by a test request with a body.
   const payload = page.waitForResponse(response => response.url().startsWith(issuer + '/__botfilter/challenge?') && response.status() === 200);
   payload.catch(() => {}); // Preserve the original navigation error if startup fails.
-  await page.goto(storage + '/mod/1?download=1', { waitUntil: 'domcontentloaded' });
+  await page.goto(storage + '/apis', { waitUntil: 'domcontentloaded' });
+  const validation = await page.evaluate(async () => {
+    const response = await fetch('/mod/1?download=1', { method: 'POST', body: 'test upload' });
+    return { status: response.status, body: await response.json() };
+  });
+  if (validation.status !== 428) throw new Error('Expected validation URL for write request');
+  await page.goto(validation.body.challenge_url, { waitUntil: 'domcontentloaded' });
   if (await page.evaluate(() => navigator.webdriver)) throw new Error('Expected normal-browser verification signals');
   const challenge = await (await payload).json();
   if (challengeRequests < 2) throw new Error('CAPTCHA pool retry was not exercised');

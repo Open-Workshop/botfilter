@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": temp / "policy.lua",
-        "../templates/challenge.html": root / "templates/challenge.html",
+        "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../assets/browser-check.js": root / "assets/browser-check.js",
         "../templates/denied.html": root / "templates/denied.html",
         "../assets/challenge.js": root / "assets/challenge.js",
         "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb",
@@ -93,7 +93,38 @@ http {{
             raise AssertionError("expected a challenge")
         except urllib.error.HTTPError as error:
             assert error.code == 403
-            assert "Проверим, что вы человек" in error.read().decode()
+            page = error.read().decode()
+            assert "Проверяем браузер" in page
+        ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
+        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
+        with urllib.request.urlopen(check, timeout=2) as response:
+            result_cookie = response.headers['Set-Cookie']
+            assert result_cookie.startswith('botfilter_check=') and 'HttpOnly' in result_cookie
+        request.add_header('Cookie', result_cookie.split(';', 1)[0])
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            raise AssertionError('automatic check did not escalate')
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+            assert 'Проверим, что вы человек' in error.read().decode()
+        # A separate benign browser check should continue without a CAPTCHA.
+        request = urllib.request.Request(base + '/mod/1', headers={'User-Agent': 'Chrome/140.0'})
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            raise AssertionError('expected automatic check')
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+            page = error.read().decode()
+        ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
+        payload = json.dumps({'ticket': ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 1920, 'screen_height': 1080}}).encode()
+        check = urllib.request.Request(base + '/__botfilter/browser-check', data=payload, headers={'User-Agent': 'Chrome/140.0', 'Content-Type': 'application/json'})
+        with urllib.request.urlopen(check, timeout=2) as response:
+            session = response.headers['Set-Cookie']
+            assert session.startswith('botfilter=') and 'HttpOnly' in session
+        request.add_header('Cookie', session.split(';', 1)[0])
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert response.read() == b'ok'
         request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0"})
         try:
             urllib.request.urlopen(request, timeout=2)

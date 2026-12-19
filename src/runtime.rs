@@ -16,9 +16,10 @@ use crate::{
     fingerprint,
     geo::GeoDb,
     policy::{
-        Action, CrawlerStatus, Decision, Policy, Request, crawler_decision, is_declared_api_bot,
+        Action, BrowserCheckSignals, CrawlerStatus, Decision, Policy, Request, crawler_decision,
+        is_declared_api_bot,
     },
-    token::{FlowContext, RedirectGrant, Tokens},
+    token::{BrowserCheckContext, FlowContext, RedirectGrant, Tokens},
 };
 
 pub struct Incoming<'a> {
@@ -32,6 +33,7 @@ pub struct Incoming<'a> {
     pub accept: Option<&'a str>,
     pub fetch_mode: Option<&'a str>,
     pub fetch_site: Option<&'a str>,
+    pub direct: bool,
     pub header_names: &'a [&'a str],
     pub header_names_truncated: bool,
     pub session: Option<&'a str>,
@@ -53,6 +55,8 @@ pub struct Runtime {
     pub challenge_html: String,
     pub denied_html: String,
     pub browser_script: Vec<u8>,
+    pub browser_check_html: String,
+    pub browser_check_script: Vec<u8>,
     policy: Policy,
     geo: GeoDb,
     crawlers: CrawlerVerifier,
@@ -77,6 +81,13 @@ impl Runtime {
         let html =
             fs::read_to_string(&config.challenge_template).context("read challenge template")?;
         challenge_page::validate_template(&html)?;
+        let browser_check_html = fs::read_to_string(&config.browser_check_template)
+            .context("read browser check template")?;
+        crate::browser_check::validate_template(&browser_check_html)?;
+        ensure!(
+            !fs::read(&config.browser_check_script)?.is_empty(),
+            "browser check script is empty"
+        );
         ensure!(
             !fs::read(&config.denied_template)?.is_empty(),
             "denial template is empty"
@@ -104,8 +115,18 @@ impl Runtime {
         let denied_html =
             fs::read_to_string(&config.denied_template).context("read denial template")?;
         let browser_script = fs::read(&config.browser_script).context("read browser script")?;
+        let browser_check_html = fs::read_to_string(&config.browser_check_template)
+            .context("read browser check template")?;
+        crate::browser_check::validate_template(&browser_check_html)?;
+        let browser_check_html =
+            browser_check_html.replace("{{BOTFILTER_PREFIX}}", &config.route_prefix);
+        let browser_check_script =
+            fs::read(&config.browser_check_script).context("read browser check script")?;
         ensure!(
-            !challenge_html.is_empty() && !denied_html.is_empty() && !browser_script.is_empty(),
+            !challenge_html.is_empty()
+                && !denied_html.is_empty()
+                && !browser_script.is_empty()
+                && !browser_check_script.is_empty(),
             "templates and browser script must not be empty"
         );
         let raw_key = fs::read(&config.secret_file).context("read token secret")?;
@@ -149,6 +170,8 @@ impl Runtime {
             challenge_html,
             denied_html,
             browser_script,
+            browser_check_html,
+            browser_check_script,
             policy,
             geo,
             crawlers,
@@ -255,6 +278,7 @@ impl Runtime {
             header_names_truncated: incoming.header_names_truncated,
             country: geo.country,
             asn: geo.asn,
+            direct: incoming.direct,
             crawler: CrawlerStatus::NotClaimed,
             has_valid_session: false,
         };
@@ -265,6 +289,34 @@ impl Runtime {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn browser_check_context(
+        &self,
+        ip: IpAddr,
+        direct: bool,
+    ) -> anyhow::Result<BrowserCheckContext> {
+        let geo = self.geo.lookup(ip)?;
+        Ok(BrowserCheckContext {
+            country: geo.country.map(str::to_owned),
+            asn: geo.asn,
+            direct,
+        })
+    }
+
+    pub fn evaluate_browser_check(
+        &self,
+        user_agent: &str,
+        flow: &FlowContext,
+        signals: &BrowserCheckSignals,
+    ) -> anyhow::Result<Decision> {
+        let context = flow
+            .browser_check
+            .as_ref()
+            .context("missing browser check context")?;
+        self.policy
+            .decide_browser_check(user_agent, context, signals)
+            .map_err(|error| anyhow::anyhow!("Lua browser check policy: {error}"))
     }
 
     pub fn session_for_allowed_request(
@@ -417,6 +469,14 @@ mod tests {
             ("denied_template", project.join("templates/denied.html")),
             ("browser_script", project.join("assets/challenge.js")),
             (
+                "browser_check_template",
+                project.join("templates/browser-check.html"),
+            ),
+            (
+                "browser_check_script",
+                project.join("assets/browser-check.js"),
+            ),
+            (
                 "country_database",
                 project.join("tests/fixtures/GeoIP2-City-Test.mmdb"),
             ),
@@ -452,6 +512,7 @@ mod tests {
             accept: None,
             fetch_mode: None,
             fetch_site: None,
+            direct: false,
             header_names: &[],
             header_names_truncated: false,
             session: None,
@@ -476,10 +537,7 @@ mod tests {
             runtime.precheck(&crawler_without_session).unwrap().reason,
             "crawler_verified"
         );
-        assert_eq!(
-            runtime.evaluate(&request).unwrap().action,
-            Action::Challenge
-        );
+        assert_eq!(runtime.evaluate(&request).unwrap().action, Action::Check);
         let public = Incoming {
             path: "/apis",
             ..request
@@ -514,10 +572,7 @@ mod tests {
             host: "site.example",
             ..direct_api
         };
-        assert_eq!(
-            runtime.evaluate(&website).unwrap().action,
-            Action::Challenge
-        );
+        assert_eq!(runtime.evaluate(&website).unwrap().action, Action::Check);
         let deadline = Instant::now() + Duration::from_secs(10);
         let challenge = loop {
             if let Some(challenge) = runtime

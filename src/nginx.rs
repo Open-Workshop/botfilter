@@ -27,6 +27,7 @@ use ngx::{
 use serde::Deserialize;
 
 use crate::{
+    browser_check::{self, Submission},
     config::{Config, EnforcementMode, NodeMode},
     policy::{Action, Decision},
     replay,
@@ -281,12 +282,7 @@ unsafe extern "C" fn access_handler(raw: *mut ngx_http_request_t) -> ngx_int_t {
     }
 }
 
-fn record_funnel(
-    worker: &Worker,
-    event: &'static str,
-    flow: &FlowContext,
-    detail: Option<&'static str>,
-) {
+fn record_funnel(worker: &Worker, event: &'static str, flow: &FlowContext, detail: Option<&str>) {
     let Some(sink) = &worker.observation else {
         return;
     };
@@ -308,6 +304,58 @@ fn render_challenge(runtime: &Runtime, flow: Option<&FlowContext>) -> anyhow::Re
         .and_then(|flow| runtime.verifier().seal_flow(flow).ok())
         .unwrap_or_default();
     crate::challenge_page::render(&runtime.challenge_html, &encoded)
+}
+
+fn browser_page(
+    request: &mut http::Request,
+    worker: &Worker,
+    host: &str,
+    flow: &FlowContext,
+    status: HTTPStatus,
+) -> Status {
+    let runtime = &worker.runtime;
+    let Ok(ticket) = runtime.verifier().seal_browser_check(flow, host) else {
+        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+    };
+    let html = browser_check::render(&runtime.browser_check_html, &ticket);
+    record_funnel(worker, "botfilter.browser_check_offered", flow, None);
+    respond(request, status, "text/html; charset=utf-8", html.as_bytes())
+}
+
+fn result_cookie_name(runtime: &Runtime) -> String {
+    format!("{}_check", runtime.config().cookie_name)
+}
+
+fn browser_result(
+    request: &http::Request,
+    runtime: &Runtime,
+    user_agent: &str,
+    now: u64,
+) -> Option<FlowContext> {
+    let cookie_name = result_cookie_name(runtime);
+    let token = session_cookie(request, &cookie_name)?;
+    runtime
+        .verifier()
+        .open_browser_result(token, user_agent, now)
+        .ok()
+}
+
+fn set_browser_result_cookie(request: &mut http::Request, runtime: &Runtime, result: &str) -> bool {
+    let domain = if runtime.config().cookie_domain.is_empty() {
+        String::new()
+    } else {
+        format!("; Domain={}", runtime.config().cookie_domain)
+    };
+    request
+        .add_header_out(
+            "Set-Cookie",
+            &format!(
+                "{}={result}; Path=/; Max-Age={}; Secure; HttpOnly; SameSite=Lax{domain}",
+                result_cookie_name(runtime),
+                runtime.config().challenge_ttl_seconds
+            ),
+        )
+        .is_some()
 }
 
 /// This variable is computed by NGINX configuration from a verified TLS client
@@ -360,7 +408,8 @@ fn handle(request: &mut http::Request) -> Status {
         };
         let runtime = &worker.runtime;
         let trusted = trusted_device(request);
-        let host = header(request, "host").unwrap_or("");
+        let host_value = header(request, "host").unwrap_or("").to_owned();
+        let host = host_value.as_str();
         if !runtime.config().monitors_host(host) {
             return Status::NGX_DECLINED;
         }
@@ -376,6 +425,12 @@ fn handle(request: &mut http::Request) -> Status {
             return HTTPStatus::NOT_FOUND.into();
         }
         match route {
+            "/browser-check.js" if method == "GET" => {
+                return respond(request, HTTPStatus::OK, "application/javascript", &runtime.browser_check_script);
+            }
+            "/browser-check" if method == "POST" => {
+                return begin_browser_check(request, runtime.config().max_verify_body_bytes);
+            }
             "/challenge.js" if method == "GET" => {
                 return respond(
                     request,
@@ -392,6 +447,17 @@ fn handle(request: &mut http::Request) -> Status {
                     return HTTPStatus::BAD_REQUEST.into();
                 };
                 let Ok(grant) = runtime.resolve_redirect(&token, &user_agent, now) else { return HTTPStatus::FORBIDDEN.into() };
+                if grant.flow.as_ref().is_some_and(|flow| flow.browser_check.is_some()) {
+                    if cookie.as_deref().is_some_and(|session| runtime.verifier().valid_session(session, &user_agent, now)) {
+                        if request.add_header_out("Location", &grant.destination).is_none() { return Status::NGX_ERROR; }
+                        return respond(request, HTTPStatus(302), "text/plain", b"Redirecting");
+                    }
+                    let flow = grant.flow.as_ref().unwrap();
+                    if !browser_result(request, runtime, &user_agent, now).is_some_and(|result| result.id == flow.id) {
+                        return browser_page(request, worker, host, flow, HTTPStatus::OK);
+                    }
+                    record_funnel(worker, "botfilter.challenge_offered", flow, None);
+                }
                 let Ok(html) = render_challenge(runtime, grant.flow.as_ref()) else {
                     if let Some(flow) = &grant.flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
                     return HTTPStatus::SERVICE_UNAVAILABLE.into();
@@ -458,12 +524,13 @@ fn handle(request: &mut http::Request) -> Status {
             accept: None,
             fetch_mode: None,
             fetch_site: None,
+            direct: header(request, "referer").is_none_or(str::is_empty),
             header_names: &[],
             header_names_truncated: false,
             session: cookie.as_deref(),
             now,
         };
-        let decision = if trusted {
+        let mut decision = if trusted {
             Ok(Decision { action: Action::Allow, reason: "trusted_device".into(), policy_evaluated: false })
         } else if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
             Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
@@ -495,6 +562,23 @@ fn handle(request: &mut http::Request) -> Status {
             };
             runtime.evaluate_policy(&incoming)
         };
+        let mut check_flow = None;
+        if runtime.config().enforcement_mode == EnforcementMode::Enforce {
+            if let Ok(decision) = &mut decision {
+                if decision.policy_evaluated && decision.action != Action::Deny {
+                    if let Some(result) = browser_result(request, runtime, &user_agent, now).filter(|flow| flow.origin_host == host) {
+                        check_flow = Some(result);
+                        decision.action = Action::Challenge;
+                        decision.reason = "browser_check_escalated".into();
+                    }
+                }
+            }
+        }
+        if let Ok(decision) = &mut decision {
+            if decision.action == Action::Check && method != "GET" {
+                decision.action = Action::Challenge;
+            }
+        }
         if let Some(observation) = &worker.observation { observation.record(Observation::new(
                 ObservationContext {
                     node_mode: runtime.config().node_mode,
@@ -514,7 +598,14 @@ fn handle(request: &mut http::Request) -> Status {
             return Status::NGX_DECLINED;
         }
         match decision {
-            Ok(decision) => match decision.action {
+            Ok(decision) => {
+                if decision.action == Action::Check {
+                    let Ok(context) = runtime.browser_check_context(ip, initial.direct) else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
+                    let Ok(mut flow) = runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now) else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
+                    flow.browser_check = Some(context);
+                    check_flow = Some(flow);
+                }
+              match decision.action {
                 Action::Allow => {
                     if decision.policy_evaluated && runtime.config().node_mode != NodeMode::Validator {
                         let Ok(session) = runtime.session_for_allowed_request(&user_agent, now)
@@ -532,13 +623,13 @@ fn handle(request: &mut http::Request) -> Status {
                     }
                     Status::NGX_DECLINED
                 }
-                Action::Challenge
+                Action::Check | Action::Challenge
                     if runtime.config().node_mode == NodeMode::Validator
                         && (method == "GET" || method == "HEAD") =>
                 {
                     let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                    let flow = if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() };
-                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); }
+                    let flow = check_flow.or_else(|| if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() });
+                    if decision.action == Action::Challenge { if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); } }
                     let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now, flow.clone())
                     else {
                         return HTTPStatus::BAD_REQUEST.into();
@@ -548,13 +639,13 @@ fn handle(request: &mut http::Request) -> Status {
                     }
                     respond(request, HTTPStatus(302), "text/plain", b"Redirecting")
                 }
-                Action::Challenge if runtime.config().node_mode == NodeMode::Validator => {
+                Action::Check | Action::Challenge if runtime.config().node_mode == NodeMode::Validator => {
                     // A redirect cannot safely replay an upload or another state-changing
                     // request. Give an integrating client a validation URL and let it
                     // explicitly repeat the original request once the session exists.
                     let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                    let flow = runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok();
-                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); }
+                    let flow = check_flow.or_else(|| runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok());
+                    if decision.action == Action::Challenge { if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); } }
                     let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now, flow)
                     else {
                         return HTTPStatus::BAD_REQUEST.into();
@@ -565,8 +656,12 @@ fn handle(request: &mut http::Request) -> Status {
                     });
                     respond(request, HTTPStatus(428), "application/json", body.to_string().as_bytes())
                 }
+                Action::Check => {
+                    let Some(flow) = check_flow else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
+                    browser_page(request, worker, host, &flow, HTTPStatus::FORBIDDEN)
+                }
                 Action::Challenge => {
-                    let flow = if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() };
+                    let flow = check_flow.or_else(|| if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() });
                     if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); }
                     let Ok(html) = render_challenge(runtime, flow.as_ref()) else {
                         if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
@@ -581,6 +676,7 @@ fn handle(request: &mut http::Request) -> Status {
                     "text/html; charset=utf-8",
                     runtime.denied_html.as_bytes(),
                 ),
+              }
             },
             Err(error) => {
                 eprintln!("botfilter policy error: {error:#}");
@@ -616,6 +712,18 @@ struct VerifyJob {
 }
 
 fn begin_verification(request: &mut http::Request, maximum: usize) -> Status {
+    begin_json_body(request, maximum, Some(body_ready))
+}
+
+fn begin_browser_check(request: &mut http::Request, maximum: usize) -> Status {
+    begin_json_body(request, maximum, Some(browser_check_ready))
+}
+
+fn begin_json_body(
+    request: &mut http::Request,
+    maximum: usize,
+    handler: ngx::ffi::ngx_http_client_body_handler_pt,
+) -> Status {
     let length = request.as_ref().headers_in.content_length_n;
     if length <= 0 || length as u64 > maximum as u64 {
         return HTTPStatus(413).into();
@@ -630,7 +738,7 @@ fn begin_verification(request: &mut http::Request, maximum: usize) -> Status {
     }
     request.as_mut().set_request_body_in_single_buf(1);
     let raw: *mut ngx_http_request_t = request.into();
-    let result = unsafe { ngx_http_read_client_request_body(raw, Some(body_ready)) };
+    let result = unsafe { ngx_http_read_client_request_body(raw, handler) };
     if result >= 300 {
         return Status(result);
     }
@@ -638,6 +746,131 @@ fn begin_verification(request: &mut http::Request, maximum: usize) -> Status {
         ngx_http_finalize_request(raw, Status::NGX_DONE.into());
     }
     Status::NGX_DONE
+}
+
+unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let request = unsafe { http::Request::from_ngx_http_request(raw) };
+        WORKER.with(|worker| {
+            let worker = worker.borrow();
+            let Some(worker) = worker.as_ref() else {
+                return HTTPStatus::SERVICE_UNAVAILABLE.into();
+            };
+            let runtime = &worker.runtime;
+            let Some(bytes) = (unsafe { read_body(raw, runtime.config().max_verify_body_bytes) })
+            else {
+                return HTTPStatus::BAD_REQUEST.into();
+            };
+            let Ok(submission) = serde_json::from_slice::<Submission>(&bytes) else {
+                return HTTPStatus::BAD_REQUEST.into();
+            };
+            let ua = request
+                .user_agent()
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let host = header(request, "host").unwrap_or("").to_owned();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs());
+            let Ok(flow) =
+                runtime
+                    .verifier()
+                    .open_browser_check(&submission.ticket, &host, &ua, now)
+            else {
+                return HTTPStatus::FORBIDDEN.into();
+            };
+            let Ok(decision) = runtime.evaluate_browser_check(&ua, &flow, &submission.signals)
+            else {
+                return HTTPStatus::SERVICE_UNAVAILABLE.into();
+            };
+            let allowed = decision.action == Action::Allow;
+            let result = if allowed {
+                runtime.session_for_allowed_request(&ua, now)
+            } else {
+                runtime
+                    .verifier()
+                    .seal_browser_result(&flow, &submission.signals)
+            };
+            let Ok(cookie) = result else {
+                return HTTPStatus::SERVICE_UNAVAILABLE.into();
+            };
+            match unsafe {
+                replay::consume(
+                    worker.replay_zone,
+                    &format!("browser-check:{}", flow.id),
+                    now,
+                    runtime.config().challenge_ttl_seconds,
+                )
+            } {
+                replay::Result::Accepted => {}
+                replay::Result::Reused => return HTTPStatus::FORBIDDEN.into(),
+                replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
+            }
+            let saved = if allowed {
+                set_session_cookie(
+                    request,
+                    &runtime.config().cookie_name,
+                    &runtime.config().cookie_domain,
+                    &cookie,
+                )
+            } else {
+                set_browser_result_cookie(request, runtime, &cookie)
+            };
+            if !saved {
+                return Status::NGX_ERROR;
+            }
+            record_funnel(
+                worker,
+                if allowed {
+                    "botfilter.browser_check_passed"
+                } else {
+                    "botfilter.browser_check_escalated"
+                },
+                &flow,
+                Some(&decision.reason),
+            );
+            respond(
+                request,
+                HTTPStatus::OK,
+                "application/json",
+                br#"{"ok":true}"#,
+            )
+        })
+    }));
+    let status = result.unwrap_or_else(|_| HTTPStatus::INTERNAL_SERVER_ERROR.into());
+    if status != Status::NGX_DONE {
+        unsafe {
+            ngx_http_finalize_request(raw, status.into());
+        }
+    }
+}
+
+unsafe fn read_body(raw: *mut ngx_http_request_t, maximum: usize) -> Option<Vec<u8>> {
+    let body = unsafe { (*raw).request_body };
+    if body.is_null() || unsafe { !(*body).temp_file.is_null() } {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut chain = unsafe { (*body).bufs };
+    while !chain.is_null() {
+        let buffer = unsafe { (*chain).buf };
+        if buffer.is_null() {
+            return None;
+        }
+        let start = unsafe { (*buffer).pos };
+        let end = unsafe { (*buffer).last };
+        if start.is_null() || end.is_null() || end < start || unsafe { (*buffer).in_file() != 0 } {
+            return None;
+        }
+        let len = unsafe { end.offset_from(start) as usize };
+        if bytes.len().saturating_add(len) > maximum {
+            return None;
+        }
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(start, len) });
+        chain = unsafe { (*chain).next };
+    }
+    Some(bytes)
 }
 
 unsafe extern "C" fn body_ready(raw: *mut ngx_http_request_t) {
@@ -665,33 +898,9 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
             return false;
         };
         let maximum = worker.runtime.config().max_verify_body_bytes;
-        let body = unsafe { (*raw).request_body };
-        if body.is_null() || unsafe { !(*body).temp_file.is_null() } {
+        let Some(bytes) = (unsafe { read_body(raw, maximum) }) else {
             return false;
-        }
-        let mut bytes = Vec::new();
-        let mut chain = unsafe { (*body).bufs };
-        while !chain.is_null() {
-            let buffer = unsafe { (*chain).buf };
-            if buffer.is_null() {
-                return false;
-            }
-            let start = unsafe { (*buffer).pos };
-            let end = unsafe { (*buffer).last };
-            if start.is_null()
-                || end.is_null()
-                || end < start
-                || unsafe { (*buffer).in_file() != 0 }
-            {
-                return false;
-            }
-            let len = unsafe { end.offset_from(start) as usize };
-            if bytes.len().saturating_add(len) > maximum {
-                return false;
-            }
-            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(start, len) });
-            chain = unsafe { (*chain).next };
-        }
+        };
         let Ok(body) = serde_json::from_slice::<VerifyBody>(&bytes) else {
             return false;
         };

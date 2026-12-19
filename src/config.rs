@@ -41,6 +41,8 @@ pub struct ServiceException {
 pub struct Config {
     pub policy_file: PathBuf,
     pub challenge_template: PathBuf,
+    pub browser_check_template: PathBuf,
+    pub browser_check_script: PathBuf,
     pub denied_template: PathBuf,
     pub browser_script: PathBuf,
     pub route_prefix: String,
@@ -96,6 +98,8 @@ impl Config {
         for value in [
             &mut config.policy_file,
             &mut config.challenge_template,
+            &mut config.browser_check_template,
+            &mut config.browser_check_script,
             &mut config.denied_template,
             &mut config.browser_script,
             &mut config.country_database,

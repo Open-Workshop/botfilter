@@ -76,6 +76,7 @@ def run_case(temp, upstream_port, role, mode):
         return {action="challenge", reason="headers_not_normalized"}
       end
       if request.path == "/deny" then return {action="deny", reason="test_deny"} end
+      if request.path == "/check" then return {action="check", reason="test_check"} end
       if request.path == "/allow" then return {action="allow", reason="test_allow"} end
       if request.path == "/error" then return {action="invalid", reason="test_error"} end
       return {action="challenge", reason="test_challenge"}
@@ -85,6 +86,8 @@ def run_case(temp, upstream_port, role, mode):
     for old, new in {
         "policy.lua": work / "policy.lua",
         "../templates/challenge.html": ROOT / "templates/challenge.html",
+        "../templates/browser-check.html": ROOT / "templates/browser-check.html",
+        "../assets/browser-check.js": ROOT / "assets/browser-check.js",
         "../templates/denied.html": ROOT / "templates/denied.html",
         "../assets/challenge.js": ROOT / "assets/challenge.js",
         "GeoLite2-Country.mmdb": ROOT / "tests/fixtures/GeoIP2-City-Test.mmdb",
@@ -155,6 +158,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')
                     assert b'200' in conn.recv(512)
                 cases = [("/challenge?private=do-not-log", None, "challenge", "test_challenge"),
+                         ("/check", None, "check", "test_check"),
                          ("/deny", None, "deny", "test_deny"),
                          ("/allow", None, "allow", "test_allow"),
                          ("/error", None, "error", "policy_error"),

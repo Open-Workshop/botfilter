@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
             source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["issuer.bf.test", "storage.bf.test"]')
             source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
             for old, new in {
-                "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html",
+                "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../assets/browser-check.js": root / "assets/browser-check.js",
                 "../templates/denied.html": root / "templates/denied.html", "../assets/challenge.js": root / "assets/challenge.js",
                 "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb", "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb", "secret.key": temp / "secret",
             }.items(): source = source.replace(f'"{old}"', json.dumps(str(new)))
@@ -105,9 +105,38 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert error.code == 302
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
+        # A separate automatic flow can finish on the issuer and return directly.
+        with open_url(location) as response:
+            auto_page = response.read().decode()
+        auto_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', auto_page).group(1)
+        payload = json.dumps({'ticket': auto_ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 1920, 'screen_height': 1080}}).encode()
+        with open_url(issuer + '/__botfilter/browser-check', data=payload, headers={'Content-Type': 'application/json'}) as response:
+            auto_session = response.headers['Set-Cookie'].split(';', 1)[0]
+        assert auto_session.startswith('botfilter=')
+        try:
+            open_url(location, headers={'Cookie': auto_session})
+            raise AssertionError('automatic check did not return to storage')
+        except urllib.error.HTTPError as error:
+            assert error.code == 302 and error.headers['Location'] == storage + '/mod/1?download=1'
+        with open_url(storage + '/mod/1?download=1', headers={**suspicious, 'Cookie': auto_session}) as response:
+            assert response.read() == b'ok'
+        try:
+            open_url(storage + '/mod/1?download=1', headers=suspicious)
+            raise AssertionError('expected second validation flow')
+        except urllib.error.HTTPError as error:
+            assert error.code == 302
+            location = error.headers['Location']
         with open_url(location) as response:
             page = response.read().decode()
-            assert "Проверим, что вы человек" in page
+            assert "Проверяем браузер" in page
+        browser_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
+        payload = json.dumps({"ticket": browser_ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        with open_url(issuer + '/__botfilter/browser-check', data=payload, headers={'Content-Type': 'application/json'}) as response:
+            check_cookie = response.headers['Set-Cookie'].split(';', 1)[0]
+            assert check_cookie.startswith('botfilter_check=')
+        with open_url(location, headers={'Cookie': check_cookie}) as response:
+            page = response.read().decode()
+            assert 'Проверим, что вы человек' in page
         context = re.search(r'data-flow="([A-Za-z0-9_-]+)"', page)
         assert context
         with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Flow': context.group(1)}) as response:
@@ -161,11 +190,11 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             issued = funnel_events('issuer')
             offered = funnel_events('validator')
             passed = [event for event in issued if event['event'] == 'botfilter.challenge_passed']
-            if passed and any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == passed[0]['flow_id'] for event in offered): break
+            if passed and any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == passed[0]['flow_id'] for event in issued): break
             time.sleep(.05)
         assert passed
         flow_id = passed[0]['flow_id']
-        assert any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == flow_id for event in offered)
+        assert any(event['event'] == 'botfilter.challenge_offered' and event['flow_id'] == flow_id for event in issued)
         assert any(event['event'] == 'botfilter.challenge_viewed' and event['flow_id'] == flow_id for event in issued)
         assert any(event['event'] == 'botfilter.challenge_issued' and event['flow_id'] == flow_id for event in issued)
         assert all(event['reason'] == passed[0]['reason'] and event['origin_host'] == passed[0]['origin_host'] for event in offered + issued if event.get('flow_id') == flow_id)

@@ -47,6 +47,7 @@ fn main() {
         header_names_truncated: false,
         country: None,
         asn: None,
+        direct: false,
         crawler: CrawlerStatus::NotClaimed,
         has_valid_session: false,
     };
