@@ -23,9 +23,9 @@ try {
   });
   const directPage = await context.newPage();
   const automatic = directPage.waitForResponse(response => response.url() === issuer + '/__botfilter/browser-check' && response.status() === 200);
-  await directPage.goto(storage + '/mod/1?download=1', { waitUntil: 'domcontentloaded' });
+  await directPage.goto(storage + '/mod/2?download=1', { waitUntil: 'domcontentloaded' });
   await automatic;
-  await directPage.waitForURL(storage + '/mod/1?download=1');
+  await directPage.waitForURL(storage + '/mod/2?download=1');
   if ((await directPage.locator('body').innerText()).trim() !== 'ok') throw new Error('Automatic browser check did not continue to storage');
   await directPage.close();
   await context.clearCookies();

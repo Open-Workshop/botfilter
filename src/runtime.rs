@@ -567,7 +567,10 @@ mod tests {
             runtime.precheck(&crawler_without_session).unwrap().reason,
             "crawler_verified"
         );
-        assert_eq!(runtime.evaluate(&request).unwrap().action, Action::Check);
+        assert_eq!(
+            runtime.evaluate(&request).unwrap().action,
+            Action::Challenge
+        );
         let public = Incoming {
             path: "/apis",
             ..request
@@ -602,7 +605,10 @@ mod tests {
             host: "site.example",
             ..direct_api
         };
-        assert_eq!(runtime.evaluate(&website).unwrap().action, Action::Check);
+        assert_eq!(
+            runtime.evaluate(&website).unwrap().action,
+            Action::Challenge
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         let challenge = loop {
             if let Some(challenge) = runtime

@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "logs").mkdir()
     (temp / "secret").write_bytes(os.urandom(32))
     policy = (root / "examples/policy.lua").read_text()
+    policy = policy.replace('return function(request)', '''return function(request)
+    if request.stage == "request" and request.path == "/mod/2" then request.country = "CN" end''', 1)
     (temp / "policy.lua").write_text(policy)
     browser_source = temp / 'browser-check.js'
     browser_source.write_text((root / 'web/browser-check.js').read_text())
@@ -42,6 +44,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "apis").write_text("ok")
     (temp / "mod").mkdir()
     (temp / "mod/1").write_text("ok")
+    (temp / "mod/2").write_text("ok")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -96,7 +99,7 @@ http {{
         with urllib.request.urlopen(base + '/__botfilter/browser-check.js', timeout=2) as response:
             assert response.read() == prepared_script
         browser_source.write_text((root / 'web/browser-check.js').read_text())
-        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
+        request = urllib.request.Request(base + "/mod/2", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError("expected a challenge")
@@ -118,7 +121,7 @@ http {{
             assert error.code == 403
             assert 'Проверим, что вы человек' in error.read().decode()
         # A separate benign browser check should continue without a CAPTCHA.
-        request = urllib.request.Request(base + '/mod/1', headers={'User-Agent': 'Chrome/140.0'})
+        request = urllib.request.Request(base + '/mod/2', headers={'User-Agent': 'Chrome/140.0'})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError('expected automatic check')

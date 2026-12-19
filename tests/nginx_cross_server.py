@@ -52,11 +52,16 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
     try:
         for index, (mode, public) in enumerate((("issuer", issuer), ("validator", storage))):
             work = temp / mode; work.mkdir(); (work / "logs").mkdir(); (work / "mod").mkdir(); (work / "mod/1").write_text("ok")
+            (work / "mod/2").write_text("ok")
+            policy = (root / "examples/policy.lua").read_text()
+            policy = policy.replace('return function(request)', '''return function(request)
+    if request.stage == "request" and request.path == "/mod/2" then request.country = "CN" end''', 1)
+            (work / "policy.lua").write_text(policy)
             source = (root / "examples/botfilter.toml").read_text()
             source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["issuer.bf.test", "storage.bf.test"]')
             source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
             for old, new in {
-                "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../web/browser-check.js": root / "web/browser-check.js", "../web/obfuscate.mjs": root / "web/obfuscate.mjs",
+                "policy.lua": work / "policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../web/browser-check.js": root / "web/browser-check.js", "../web/obfuscate.mjs": root / "web/obfuscate.mjs",
                 "../templates/denied.html": root / "templates/denied.html", "../assets/challenge.js": root / "assets/challenge.js",
                 "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb", "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb", "secret.key": temp / "secret",
             }.items(): source = source.replace(f'"{old}"', json.dumps(str(new)))
@@ -105,8 +110,16 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert error.code == 302
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
-        # A separate automatic flow can finish on the issuer and return directly.
         with open_url(location) as response:
+            assert "Проверим, что вы человек" in response.read().decode()
+        # A separate automatic flow can finish on the issuer and return directly.
+        try:
+            open_url(storage + "/mod/2?download=1", headers=suspicious)
+            raise AssertionError('expected automatic validation flow')
+        except urllib.error.HTTPError as error:
+            assert error.code == 302
+            auto_location = error.headers['Location']
+        with open_url(auto_location) as response:
             auto_page = response.read().decode()
         auto_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', auto_page).group(1)
         payload = json.dumps({'ticket': auto_ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 1920, 'screen_height': 1080}}).encode()
@@ -114,14 +127,14 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             auto_session = response.headers['Set-Cookie'].split(';', 1)[0]
         assert auto_session.startswith('botfilter=')
         try:
-            open_url(location, headers={'Cookie': auto_session})
+            open_url(auto_location, headers={'Cookie': auto_session})
             raise AssertionError('automatic check did not return to storage')
         except urllib.error.HTTPError as error:
-            assert error.code == 302 and error.headers['Location'] == storage + '/mod/1?download=1'
-        with open_url(storage + '/mod/1?download=1', headers={**suspicious, 'Cookie': auto_session}) as response:
+            assert error.code == 302 and error.headers['Location'] == storage + '/mod/2?download=1'
+        with open_url(storage + '/mod/2?download=1', headers={**suspicious, 'Cookie': auto_session}) as response:
             assert response.read() == b'ok'
         try:
-            open_url(storage + '/mod/1?download=1', headers=suspicious)
+            open_url(storage + '/mod/2?download=1', headers=suspicious)
             raise AssertionError('expected second validation flow')
         except urllib.error.HTTPError as error:
             assert error.code == 302
@@ -162,7 +175,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 if error.code != 503: raise
                 time.sleep(0.05)
         else: raise RuntimeError("CAPTCHA pool did not fill")
-        assert challenge["return_to"] == storage + "/mod/1?download=1"
+        assert challenge["return_to"] == storage + "/mod/2?download=1"
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
         solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
         payload = json.dumps({"ticket": challenge["ticket"], "points": points, "solution": solution, "browser_signals": {"webdriver": False, "languages": 2}}).encode()
@@ -170,7 +183,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert json.load(response)["ok"]
             cookie = response.headers["Set-Cookie"]
             assert "Domain=bf.test" in cookie and "Max-Age" not in cookie
-        with open_url(storage + "/mod/1?download=1", headers={**suspicious, "Cookie": cookie.split(';', 1)[0]}) as response:
+        with open_url(storage + "/mod/2?download=1", headers={**suspicious, "Cookie": cookie.split(';', 1)[0]}) as response:
             assert response.read() == b"ok"
         try:
             open_url(issuer + "/__botfilter/page?return_token=" + token + "A")

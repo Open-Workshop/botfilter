@@ -414,7 +414,7 @@ mod tests {
         req.header_names = &["accept-language", "sec-fetch-mode"];
         assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
         req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
-        assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
         req.fingerprint = crate::fingerprint::assess(req.user_agent, None);
         req.crawler = CrawlerStatus::Verified;
         assert_eq!(policy.decide(&req).unwrap().reason, "crawler_verified");
@@ -461,6 +461,10 @@ mod tests {
         req.asn = None;
         req.header_names = &["accept-language", "sec-fetch-mode"];
         assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+        req.country = Some("RU");
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+        req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
         let context = BrowserCheckContext {
             country: Some("CN".into()),
             asn: None,

@@ -33,10 +33,10 @@ return function(request)
     end
     if request.asn and monitored_asns[request.asn] then add(1, "monitored_asn") end
     if request.country and monitored_countries[request.country] then add(1, "monitored_country") end
-    if request.country == "CN" and request.direct then add(2, "direct_network_profile") end
-    local reason = #reasons == 0 and "no_risk_signals" or table.concat(reasons, ",")
-    if score >= 2 then
-        return { action = request.method == "GET" and "check" or "challenge", reason = reason }
+    if request.method == "GET" and request.country == "CN" and request.direct then
+        return { action = "check", reason = "direct_network_profile" }
     end
+    local reason = #reasons == 0 and "no_risk_signals" or table.concat(reasons, ",")
+    if score >= 2 then return { action = "challenge", reason = reason } end
     return { action = "allow", reason = reason }
 end
