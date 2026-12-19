@@ -52,60 +52,34 @@ pub struct ChallengeResponse {
 
 pub struct Runtime {
     config: Config,
-    pub challenge_html: String,
-    pub denied_html: String,
-    pub browser_script: Vec<u8>,
-    pub browser_check_html: String,
-    pub browser_check_script: Vec<u8>,
+    pub challenge_html: Arc<str>,
+    pub denied_html: Arc<str>,
+    pub browser_script: Arc<[u8]>,
+    pub browser_check_html: Arc<str>,
+    pub browser_check_script: Arc<[u8]>,
     policy: Policy,
-    geo: GeoDb,
+    geo: Arc<GeoDb>,
     crawlers: CrawlerVerifier,
     captchas: Option<CaptchaPool>,
     tokens: Arc<Tokens>,
     session_cache: RefCell<LruCache<[u8; 32], (u64, u64)>>,
 }
 
-impl Runtime {
-    /// Validate files and policy while checking NGINX configuration, without
-    /// starting worker threads in the master process.
-    pub fn validate(path: &Path) -> anyhow::Result<()> {
-        let config = Config::load(path)?;
-        let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
-        Policy::new(
-            &policy_source,
-            config.lua_memory_bytes,
-            config.lua_instruction_limit,
-            config.api_prefixes.clone(),
-        )
-        .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
-        let html =
-            fs::read_to_string(&config.challenge_template).context("read challenge template")?;
-        challenge_page::validate_template(&html)?;
-        let browser_check_html = fs::read_to_string(&config.browser_check_template)
-            .context("read browser check template")?;
-        crate::browser_check::validate_template(&browser_check_html)?;
-        ensure!(
-            !fs::read(&config.browser_check_script)?.is_empty(),
-            "browser check script is empty"
-        );
-        ensure!(
-            !fs::read(&config.denied_template)?.is_empty(),
-            "denial template is empty"
-        );
-        ensure!(
-            !fs::read(&config.browser_script)?.is_empty(),
-            "browser script is empty"
-        );
-        ensure!(
-            fs::read(&config.secret_file)?.len() == 32,
-            "token secret must contain exactly 32 bytes"
-        );
-        GeoDb::open(&config.country_database, &config.asn_database)?;
-        CaptchaPool::validate(&config.captcha_labels, &config.captcha_layout)?;
-        Ok(())
-    }
+/// Immutable resources prepared once per NGINX configuration cycle, before fork.
+pub struct PreparedRuntime {
+    config: Config,
+    policy_source: String,
+    challenge_html: Arc<str>,
+    denied_html: Arc<str>,
+    browser_script: Arc<[u8]>,
+    browser_check_html: Arc<str>,
+    browser_check_script: Arc<[u8]>,
+    key: [u8; 32],
+    geo: Arc<GeoDb>,
+}
 
-    pub fn load(path: &Path, challenge_instance: [u8; 32]) -> anyhow::Result<Self> {
+impl PreparedRuntime {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
         let config = Config::load(path)?;
         let policy_source = fs::read_to_string(&config.policy_file).context("read Lua policy")?;
         let challenge_html =
@@ -120,30 +94,77 @@ impl Runtime {
         crate::browser_check::validate_template(&browser_check_html)?;
         let browser_check_html =
             browser_check_html.replace("{{BOTFILTER_PREFIX}}", &config.route_prefix);
-        let browser_check_script =
+        let browser_check_source =
             fs::read(&config.browser_check_script).context("read browser check script")?;
         ensure!(
             !challenge_html.is_empty()
                 && !denied_html.is_empty()
                 && !browser_script.is_empty()
-                && !browser_check_script.is_empty(),
+                && !browser_check_source.is_empty(),
             "templates and browser script must not be empty"
         );
         let raw_key = fs::read(&config.secret_file).context("read token secret")?;
         let key: [u8; 32] = raw_key
             .try_into()
             .map_err(|_| anyhow::anyhow!("token secret must contain exactly 32 bytes"))?;
+        let geo = Arc::new(GeoDb::open(&config.country_database, &config.asn_database)?);
+        Policy::new(
+            &policy_source,
+            config.lua_memory_bytes,
+            config.lua_instruction_limit,
+            config.api_prefixes.clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
+        CaptchaPool::validate(&config.captcha_labels, &config.captcha_layout)?;
+        let browser_check_script = if config.node_mode == NodeMode::Validator
+            || config.enforcement_mode == EnforcementMode::Observe
+        {
+            Vec::new()
+        } else {
+            crate::browser_check::prepare_script(&config, &browser_check_source)?
+        };
+        Ok(Self {
+            config,
+            policy_source,
+            challenge_html: challenge_html.into(),
+            denied_html: denied_html.into(),
+            browser_script: browser_script.into(),
+            browser_check_html: browser_check_html.into(),
+            browser_check_script: browser_check_script.into(),
+            key,
+            geo,
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+}
+
+impl Runtime {
+    pub fn validate(path: &Path) -> anyhow::Result<()> {
+        PreparedRuntime::load(path).map(|_| ())
+    }
+
+    pub fn load(path: &Path, challenge_instance: [u8; 32]) -> anyhow::Result<Self> {
+        Self::from_prepared(&PreparedRuntime::load(path)?, challenge_instance)
+    }
+
+    pub fn from_prepared(
+        prepared: &PreparedRuntime,
+        challenge_instance: [u8; 32],
+    ) -> anyhow::Result<Self> {
+        let config = prepared.config.clone();
         let tokens = Tokens::new(
-            &key,
+            &prepared.key,
             config.challenge_ttl_seconds,
             config.session_ttl_seconds,
             config.altcha_cost,
             config.altcha_key_prefix.clone(),
             challenge_instance,
         )?;
-        let geo = GeoDb::open(&config.country_database, &config.asn_database)?;
         let policy = Policy::new(
-            &policy_source,
+            &prepared.policy_source,
             config.lua_memory_bytes,
             config.lua_instruction_limit,
             config.api_prefixes.clone(),
@@ -167,13 +188,13 @@ impl Runtime {
         ));
         Ok(Self {
             config,
-            challenge_html,
-            denied_html,
-            browser_script,
-            browser_check_html,
-            browser_check_script,
+            challenge_html: prepared.challenge_html.clone(),
+            denied_html: prepared.denied_html.clone(),
+            browser_script: prepared.browser_script.clone(),
+            browser_check_html: prepared.browser_check_html.clone(),
+            browser_check_script: prepared.browser_check_script.clone(),
             policy,
-            geo,
+            geo: prepared.geo.clone(),
             crawlers,
             captchas,
             tokens: Arc::new(tokens),
@@ -472,9 +493,10 @@ mod tests {
                 "browser_check_template",
                 project.join("templates/browser-check.html"),
             ),
+            ("browser_check_script", project.join("web/browser-check.js")),
             (
-                "browser_check_script",
-                project.join("assets/browser-check.js"),
+                "browser_check_obfuscator",
+                project.join("web/obfuscate.mjs"),
             ),
             (
                 "country_database",
@@ -490,7 +512,15 @@ mod tests {
         }
         let path = dir.path().join("botfilter.toml");
         fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-        let runtime = Runtime::load(&path, [7; 32]).unwrap();
+        let prepared = PreparedRuntime::load(&path).unwrap();
+        let source = fs::read(&prepared.config.browser_check_script).unwrap();
+        assert_ne!(prepared.browser_check_script.as_ref(), source.as_slice());
+        let runtime = Runtime::from_prepared(&prepared, [7; 32]).unwrap();
+        assert!(Arc::ptr_eq(
+            &prepared.browser_check_script,
+            &runtime.browser_check_script
+        ));
+        assert!(Arc::ptr_eq(&prepared.geo, &runtime.geo));
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

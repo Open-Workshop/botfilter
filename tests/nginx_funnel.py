@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='botfilter-funnel-') as name:
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
     source = source.replace('captcha_pool_size = 32', 'captcha_pool_size = 2').replace('captcha_workers = 2', 'captcha_workers = 1')
     for old, new in {
-        'policy.lua': temp / 'policy.lua', '../templates/challenge.html': root / 'templates/challenge.html', '../templates/browser-check.html': root / 'templates/browser-check.html', '../assets/browser-check.js': root / 'assets/browser-check.js',
+        'policy.lua': temp / 'policy.lua', '../templates/challenge.html': root / 'templates/challenge.html', '../templates/browser-check.html': root / 'templates/browser-check.html', '../web/browser-check.js': root / 'web/browser-check.js', '../web/obfuscate.mjs': root / 'web/obfuscate.mjs',
         '../templates/denied.html': root / 'templates/denied.html', '../assets/challenge.js': root / 'assets/challenge.js',
         'GeoLite2-Country.mmdb': root / 'tests/fixtures/GeoIP2-City-Test.mmdb', 'GeoLite2-ASN.mmdb': root / 'tests/fixtures/GeoLite2-ASN-Test.mmdb', 'secret.key': temp / 'secret',
     }.items(): source = source.replace('"' + old + '"', json.dumps(str(new)))
@@ -62,7 +62,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
     process = subprocess.Popen([str(nginx), '-p', str(temp), '-c', str(temp / 'nginx.conf')], stderr=subprocess.DEVNULL)
     base = f'http://127.0.0.1:{port}'
     try:
-        for _ in range(100):
+        for _ in range(600):
             try: status, _, page = request(base, '/mod/1'); break
             except OSError:
                 if process.poll() is not None: raise RuntimeError('NGINX exited')

@@ -23,12 +23,14 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "secret").write_bytes(os.urandom(32))
     policy = (root / "examples/policy.lua").read_text()
     (temp / "policy.lua").write_text(policy)
+    browser_source = temp / 'browser-check.js'
+    browser_source.write_text((root / 'web/browser-check.js').read_text())
     source = (root / "examples/botfilter.toml").read_text()
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1", "localhost"]')
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": temp / "policy.lua",
-        "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../assets/browser-check.js": root / "assets/browser-check.js",
+        "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../web/browser-check.js": browser_source, "../web/obfuscate.mjs": root / "web/obfuscate.mjs",
         "../templates/denied.html": root / "templates/denied.html",
         "../assets/challenge.js": root / "assets/challenge.js",
         "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb",
@@ -76,7 +78,7 @@ http {{
     process = subprocess.Popen([str(nginx), "-p", str(temp), "-c", str(temp / "nginx.conf")], stderr=subprocess.PIPE)
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(100):
+        for _ in range(600):
             try:
                 with urllib.request.urlopen(base + "/apis", timeout=0.2) as response:
                     assert response.read() == b"ok"
@@ -87,6 +89,13 @@ http {{
                 time.sleep(0.05)
         else:
             raise RuntimeError("nginx did not start")
+        with urllib.request.urlopen(base + '/__botfilter/browser-check.js', timeout=2) as response:
+            prepared_script = response.read()
+        assert prepared_script != browser_source.read_bytes()
+        browser_source.write_text('throw new Error("changed source");')
+        with urllib.request.urlopen(base + '/__botfilter/browser-check.js', timeout=2) as response:
+            assert response.read() == prepared_script
+        browser_source.write_text((root / 'web/browser-check.js').read_text())
         request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
         try:
             urllib.request.urlopen(request, timeout=2)
@@ -186,8 +195,19 @@ http {{
         except urllib.error.HTTPError as error:
             assert error.code == 403
         if master:
+            browser_source.write_text('window.browserCheckReloadTest = true;')
             process.send_signal(signal.SIGHUP)
-            time.sleep(0.3)
+            for _ in range(600):
+                try:
+                    with urllib.request.urlopen(base + '/__botfilter/browser-check.js', timeout=2) as response:
+                        if response.read() != prepared_script:
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            else:
+                raise RuntimeError('reload did not prepare new browser script')
+            browser_source.write_text((root / 'web/browser-check.js').read_text())
             try:
                 verify(points)
                 raise AssertionError("reload forgot a solved challenge")
@@ -215,7 +235,7 @@ http {{
         if master:
             process.terminate(); process.wait(timeout=5)
             process = subprocess.Popen([str(nginx), "-p", str(temp), "-c", str(temp / "nginx.conf")], stderr=subprocess.PIPE)
-            for _ in range(100):
+            for _ in range(600):
                 try:
                     with urllib.request.urlopen(base + "/apis", timeout=0.2) as response: assert response.read() == b"ok"
                     break

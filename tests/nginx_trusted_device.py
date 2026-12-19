@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-device-") as directory:
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["localhost"]')
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
-        "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../assets/browser-check.js": root / "assets/browser-check.js",
+        "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../web/browser-check.js": root / "web/browser-check.js", "../web/obfuscate.mjs": root / "web/obfuscate.mjs",
         "../templates/denied.html": root / "templates/denied.html", "../assets/challenge.js": root / "assets/challenge.js",
         "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb",
         "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb", "secret.key": work / "secret",
@@ -72,7 +72,7 @@ http {{
                     return response.status
             except urllib.error.HTTPError as error:
                 return error.code
-        for _ in range(100):
+        for _ in range(600):
             try:
                 assert request() == 403
                 break

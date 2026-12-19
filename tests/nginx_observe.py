@@ -87,7 +87,8 @@ def run_case(temp, upstream_port, role, mode):
         "policy.lua": work / "policy.lua",
         "../templates/challenge.html": ROOT / "templates/challenge.html",
         "../templates/browser-check.html": ROOT / "templates/browser-check.html",
-        "../assets/browser-check.js": ROOT / "assets/browser-check.js",
+        "../web/browser-check.js": ROOT / "web/browser-check.js",
+        "../web/obfuscate.mjs": ROOT / "web/obfuscate.mjs",
         "../templates/denied.html": ROOT / "templates/denied.html",
         "../assets/challenge.js": ROOT / "assets/challenge.js",
         "GeoLite2-Country.mmdb": ROOT / "tests/fixtures/GeoIP2-City-Test.mmdb",
@@ -142,7 +143,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         process = subprocess.Popen([str(NGINX), "-p", str(work), "-c", str(work / "nginx.conf")], stderr=stderr)
         base = f"http://127.0.0.1:{port}"
         try:
-            for _ in range(150):
+            for _ in range(600):
                 try:
                     status, _, _ = request(base, "/apis")
                     if status == 200:

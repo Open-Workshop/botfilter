@@ -4,10 +4,11 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild challenge.js browser-check.js --bundle --format=iife --minify --outdir=../assets --legal-comments=linked"
+    "build": "esbuild challenge.js --bundle --format=iife --minify --outfile=../assets/challenge.js --legal-comments=linked"
   },
   "dependencies": {
-    "altcha-lib": "2.10.0"
+    "altcha-lib": "2.10.0",
+    "javascript-obfuscator": "4.2.2"
   },
   "devDependencies": {
     "esbuild": "0.28.1",

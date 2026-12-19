@@ -28,22 +28,22 @@ use serde::Deserialize;
 
 use crate::{
     browser_check::{self, Submission},
-    config::{Config, EnforcementMode, NodeMode},
+    config::{EnforcementMode, NodeMode},
     policy::{Action, Decision},
     replay,
-    runtime::{Incoming, Runtime},
+    runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
     token::{FlowContext, Tokens},
 };
 
 struct MainConf {
-    path: Option<PathBuf>,
+    prepared: Option<PreparedRuntime>,
     replay_zone: *mut ngx_shm_zone_t,
 }
 impl Default for MainConf {
     fn default() -> Self {
         Self {
-            path: None,
+            prepared: None,
             replay_zone: ptr::null_mut(),
         }
     }
@@ -66,23 +66,21 @@ impl HttpModule for Module {
     }
 
     unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
-        if Module::main_conf(unsafe { &*cf }).is_none_or(|config| config.path.is_none()) {
+        if Module::main_conf(unsafe { &*cf }).is_none_or(|config| config.prepared.is_none()) {
             ngx_conf_log_error!(NGX_LOG_EMERG, cf, "botfilter_config is required");
             return Status::NGX_ERROR.into();
         }
         let Some(main) = Module::main_conf_mut(unsafe { &*cf }) else {
             return Status::NGX_ERROR.into();
         };
-        let Some(path) = main.path.as_ref() else {
+        let Some(prepared) = main.prepared.as_ref() else {
             return Status::NGX_ERROR.into();
         };
-        let Ok(config) = Config::load(path) else {
-            return Status::NGX_ERROR.into();
-        };
+        let config = prepared.config();
         if config.node_mode != NodeMode::Validator
             && config.enforcement_mode != EnforcementMode::Observe
         {
-            let Some(zone) = (unsafe { replay::configure(cf, &config) }) else {
+            let Some(zone) = (unsafe { replay::configure(cf, config) }) else {
                 return Status::NGX_ERROR.into();
             };
             main.replay_zone = zone;
@@ -142,12 +140,10 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     let Some(main) = Module::main_conf(unsafe { &*cycle }) else {
         return Status::NGX_ERROR.into();
     };
-    let Some(path) = main.path.as_ref() else {
+    let Some(prepared) = main.prepared.as_ref() else {
         return Status::NGX_ERROR.into();
     };
-    let Ok(config) = Config::load(path) else {
-        return Status::NGX_ERROR.into();
-    };
+    let config = prepared.config();
     if config.node_mode == NodeMode::Validator
         || config.enforcement_mode == EnforcementMode::Observe
     {
@@ -175,7 +171,7 @@ extern "C" fn set_config(
         return ngx::core::NGX_CONF_ERROR;
     };
     let path = PathBuf::from(value);
-    if !path.is_absolute() || Runtime::validate(&path).is_err() {
+    if !path.is_absolute() {
         ngx_conf_log_error!(
             NGX_LOG_EMERG,
             cf,
@@ -184,10 +180,16 @@ extern "C" fn set_config(
         return ngx::core::NGX_CONF_ERROR;
     }
     let config = unsafe { &mut *conf.cast::<MainConf>() };
-    if config.path.is_some() {
+    if config.prepared.is_some() {
         return ngx::core::NGX_CONF_ERROR;
     }
-    config.path = Some(path);
+    match PreparedRuntime::load(&path) {
+        Ok(prepared) => config.prepared = Some(prepared),
+        Err(error) => {
+            eprintln!("botfilter configuration failed: {error:#}");
+            return ngx::core::NGX_CONF_ERROR;
+        }
+    }
     ngx::core::NGX_CONF_OK
 }
 
@@ -198,7 +200,7 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     let Some(main) = Module::main_conf(unsafe { &*cycle }) else {
         return Status::NGX_ERROR.into();
     };
-    let Some(path) = main.path.as_ref() else {
+    let Some(prepared) = main.prepared.as_ref() else {
         return Status::NGX_ERROR.into();
     };
     let instance = if main.replay_zone.is_null() {
@@ -209,7 +211,7 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
         };
         nonce
     };
-    match Runtime::load(path, instance) {
+    match Runtime::from_prepared(prepared, instance) {
         Ok(runtime) => {
             let observation = match ObservationSink::stderr(
                 runtime.config().telemetry_queue_capacity,

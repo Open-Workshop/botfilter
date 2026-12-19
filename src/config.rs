@@ -43,6 +43,8 @@ pub struct Config {
     pub challenge_template: PathBuf,
     pub browser_check_template: PathBuf,
     pub browser_check_script: PathBuf,
+    pub browser_check_obfuscator: PathBuf,
+    pub browser_check_node: PathBuf,
     pub denied_template: PathBuf,
     pub browser_script: PathBuf,
     pub route_prefix: String,
@@ -100,6 +102,7 @@ impl Config {
             &mut config.challenge_template,
             &mut config.browser_check_template,
             &mut config.browser_check_script,
+            &mut config.browser_check_obfuscator,
             &mut config.denied_template,
             &mut config.browser_script,
             &mut config.country_database,
@@ -115,6 +118,10 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.browser_check_node.is_absolute(),
+            "browser_check_node must be an absolute executable path"
+        );
         for rule in &self.service_exceptions {
             ensure!(
                 !rule.name.is_empty()

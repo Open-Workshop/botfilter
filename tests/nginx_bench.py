@@ -18,9 +18,9 @@ with tempfile.TemporaryDirectory(prefix="botfilter-bench-") as temp:
     (temp / "secret").write_bytes(os.urandom(32))
     source = (root / "examples/botfilter.toml").read_text()
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
-        source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
+    source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
-        "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../assets/browser-check.js": root / "assets/browser-check.js",
+        "policy.lua": root / "examples/policy.lua", "../templates/challenge.html": root / "templates/challenge.html", "../templates/browser-check.html": root / "templates/browser-check.html", "../web/browser-check.js": root / "web/browser-check.js", "../web/obfuscate.mjs": root / "web/obfuscate.mjs",
         "../templates/denied.html": root / "templates/denied.html", "../assets/challenge.js": root / "assets/challenge.js",
         "GeoLite2-Country.mmdb": root / "tests/fixtures/GeoIP2-City-Test.mmdb", "GeoLite2-ASN.mmdb": root / "tests/fixtures/GeoLite2-ASN-Test.mmdb", "secret.key": temp / "secret",
     }.items(): source = source.replace(f'"{old}"', json.dumps(str(new)))
@@ -41,7 +41,7 @@ http {{ access_log off; keepalive_requests 1000000; {config_line} server {{ list
         process = subprocess.Popen([str(nginx), "-p", str(temp), "-c", str(temp / "nginx.conf")], stderr=subprocess.PIPE)
         url = f"http://127.0.0.1:{port}/bench"
         try:
-            for _ in range(100):
+            for _ in range(600):
                 try:
                     req = urllib.request.Request(url, headers={"User-Agent": "Chrome/140.0", "Accept-Language": "ru", "Sec-Fetch-Mode": "navigate"})
                     with urllib.request.urlopen(req, timeout=.2) as response:
