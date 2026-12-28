@@ -12,7 +12,7 @@ use crate::{
     captcha::CaptchaPool,
     challenge_page,
     config::{Config, EnforcementMode, NodeMode, parse_origin},
-    crawler::CrawlerVerifier,
+    crawler::{CrawlerIdentity, CrawlerVerifier},
     fingerprint,
     geo::GeoDb,
     policy::{
@@ -203,14 +203,23 @@ impl Runtime {
     }
 
     pub fn evaluate(&self, incoming: &Incoming<'_>) -> anyhow::Result<Decision> {
-        if let Some(decision) = self.precheck(incoming) {
+        let crawler = self.identify_crawler(incoming);
+        if let Some(decision) = self.precheck(incoming, crawler.status) {
             return Ok(decision);
         }
         self.evaluate_policy(incoming)
     }
 
+    pub fn identify_crawler(&self, incoming: &Incoming<'_>) -> CrawlerIdentity<'_> {
+        self.crawlers.identify(incoming.ip, incoming.user_agent)
+    }
+
     /// Fast exemptions that do not need header collection or a GeoIP lookup.
-    pub fn precheck(&self, incoming: &Incoming<'_>) -> Option<Decision> {
+    pub(crate) fn precheck(
+        &self,
+        incoming: &Incoming<'_>,
+        crawler: CrawlerStatus,
+    ) -> Option<Decision> {
         if matches!(incoming.method, "GET" | "HEAD")
             && self
                 .config
@@ -234,9 +243,7 @@ impl Runtime {
                 policy_evaluated: false,
             });
         }
-        if let Some(decision) =
-            crawler_decision(self.crawlers.status(incoming.ip, incoming.user_agent))
-        {
+        if let Some(decision) = crawler_decision(crawler) {
             return Some(decision);
         }
         if self.policy.is_api_bot(incoming.path, incoming.user_agent)
@@ -556,7 +563,7 @@ mod tests {
             ..request
         };
         assert_eq!(
-            runtime.precheck(&crawler_request).unwrap().reason,
+            runtime.evaluate(&crawler_request).unwrap().reason,
             "valid_session"
         );
         let crawler_without_session = Incoming {
@@ -564,7 +571,7 @@ mod tests {
             ..crawler_request
         };
         assert_eq!(
-            runtime.precheck(&crawler_without_session).unwrap().reason,
+            runtime.evaluate(&crawler_without_session).unwrap().reason,
             "crawler_verified"
         );
         assert_eq!(

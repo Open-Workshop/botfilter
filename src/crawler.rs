@@ -88,6 +88,15 @@ pub struct CrawlerVerifier {
     snapshots: Arc<Vec<Option<Arc<ArcSwapOption<Snapshot>>>>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrawlerIdentity<'a> {
+    pub status: CrawlerStatus,
+    /// Matched configuration key, including for a disproven claim.
+    pub engine: Option<&'a str>,
+}
+
+pub const MAX_ENGINE_LEN: usize = 40;
+
 impl CrawlerConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
@@ -121,11 +130,19 @@ impl CrawlerConfig {
         );
         for rule in &self.rules {
             ensure!(
-                !rule.name.is_empty()
-                    && !rule.user_agent_tokens.is_empty()
+                (1..=MAX_ENGINE_LEN).contains(&rule.name.len())
+                    && rule.name != "none"
+                    && rule.name.bytes().all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || c == b'_'
+                        || c == b'-'),
+                "invalid crawler engine key"
+            );
+            ensure!(
+                !rule.user_agent_tokens.is_empty()
                     && rule.user_agent_tokens.len() <= 64
                     && rule.user_agent_tokens.iter().all(|token| !token.is_empty()),
-                "crawler name and UA tokens must not be empty"
+                "crawler UA tokens must not be empty"
             );
             ensure!(
                 rule.dns_suffixes.iter().all(|s| !s.is_empty()
@@ -203,14 +220,24 @@ impl CrawlerVerifier {
     }
 
     /// Never waits for a DNS lookup or a busy cache lock.
-    pub fn status(&self, ip: IpAddr, user_agent: &str) -> CrawlerStatus {
+    pub fn identify(&self, ip: IpAddr, user_agent: &str) -> CrawlerIdentity<'_> {
         let Some((rule_index, rule)) = self.rules.iter().enumerate().find(|(_, r)| {
             r.user_agent_tokens
                 .iter()
                 .any(|token| user_agent.contains(token))
         }) else {
-            return CrawlerStatus::NotClaimed;
+            return CrawlerIdentity {
+                status: CrawlerStatus::NotClaimed,
+                engine: None,
+            };
         };
+        CrawlerIdentity {
+            status: self.verify(ip, rule_index, rule),
+            engine: Some(&rule.name),
+        }
+    }
+
+    fn verify(&self, ip: IpAddr, rule_index: usize, rule: &CrawlerRule) -> CrawlerStatus {
         if rule.networks.iter().any(|net| net.contains(&ip)) {
             return CrawlerStatus::Verified;
         }
@@ -512,22 +539,43 @@ mod tests {
             retry_seconds: 2,
             dns_timeout_ms: 100,
         };
+        for invalid in [
+            "none",
+            "a\r\nb",
+            "has space",
+            &"x".repeat(MAX_ENGINE_LEN + 1),
+        ] {
+            let mut bad = config.clone();
+            bad.rules[0].name = invalid.into();
+            assert!(bad.validate().is_err());
+        }
         let verifier = CrawlerVerifier::start(config).unwrap();
         assert_eq!(
-            verifier.status("192.0.2.4".parse().unwrap(), "ExampleBot/1"),
+            verifier.identify("192.0.2.4".parse().unwrap(), "ExampleBot/1"),
+            CrawlerIdentity {
+                status: CrawlerStatus::Verified,
+                engine: Some("example")
+            }
+        );
+        assert_eq!(
+            verifier
+                .identify("192.0.2.4".parse().unwrap(), "ExampleImages/2")
+                .status,
             CrawlerStatus::Verified
         );
         assert_eq!(
-            verifier.status("192.0.2.4".parse().unwrap(), "ExampleImages/2"),
-            CrawlerStatus::Verified
+            verifier.identify("203.0.113.1".parse().unwrap(), "ExampleBot/1"),
+            CrawlerIdentity {
+                status: CrawlerStatus::Pending,
+                engine: Some("example")
+            }
         );
         assert_eq!(
-            verifier.status("203.0.113.1".parse().unwrap(), "ExampleBot/1"),
-            CrawlerStatus::Pending
-        );
-        assert_eq!(
-            verifier.status("192.0.2.4".parse().unwrap(), "browser"),
-            CrawlerStatus::NotClaimed
+            verifier.identify("192.0.2.4".parse().unwrap(), "browser"),
+            CrawlerIdentity {
+                status: CrawlerStatus::NotClaimed,
+                engine: None
+            }
         );
     }
 
@@ -552,10 +600,14 @@ mod tests {
             "YandexMetrika/4.0",
             "YaDirectFetcher/1.0",
         ] {
-            assert_eq!(verifier.status(ip, ua), CrawlerStatus::Verified, "{ua}");
+            assert_eq!(
+                verifier.identify(ip, ua).status,
+                CrawlerStatus::Verified,
+                "{ua}"
+            );
         }
         assert_eq!(
-            verifier.status(ip, "Mozilla/5.0 YaBrowser/26.1"),
+            verifier.identify(ip, "Mozilla/5.0 YaBrowser/26.1").status,
             CrawlerStatus::NotClaimed
         );
     }
@@ -592,14 +644,22 @@ mod tests {
             "Mozilla/5.0 (compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
             "Claude-SearchBot",
         ] {
-            assert_eq!(verifier.status(ip, ua), CrawlerStatus::Verified, "{ua}");
+            assert_eq!(
+                verifier.identify(ip, ua).status,
+                CrawlerStatus::Verified,
+                "{ua}"
+            );
         }
         for ua in [
             "Mozilla/5.0 YaBrowser/26.1",
             "Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15",
             "Mozilla/5.0 (compatible; GPTBot/1.2)",
         ] {
-            assert_eq!(verifier.status(ip, ua), CrawlerStatus::NotClaimed, "{ua}");
+            assert_eq!(
+                verifier.identify(ip, ua).status,
+                CrawlerStatus::NotClaimed,
+                "{ua}"
+            );
         }
     }
 
@@ -656,10 +716,14 @@ mod tests {
             ("203.0.113.1", CrawlerStatus::Impersonated),
         ] {
             let ip = ip.parse().unwrap();
-            assert_eq!(verifier.status(ip, "TestBot"), CrawlerStatus::Pending);
+            assert_eq!(
+                verifier.identify(ip, "TestBot").status,
+                CrawlerStatus::Pending
+            );
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let status = verifier.status(ip, "TestBot");
+                let CrawlerIdentity { status, engine } = verifier.identify(ip, "TestBot");
+                assert_eq!(engine, Some("test"));
                 if status == expected {
                     break;
                 }
@@ -678,9 +742,12 @@ mod tests {
         );
         verifier.snapshots[0].as_ref().unwrap().store(Some(changed));
         let ip = "203.0.113.1".parse().unwrap();
-        assert_eq!(verifier.status(ip, "TestBot"), CrawlerStatus::Pending);
+        assert_eq!(
+            verifier.identify(ip, "TestBot").status,
+            CrawlerStatus::Pending
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
-        while verifier.status(ip, "TestBot") != CrawlerStatus::Verified {
+        while verifier.identify(ip, "TestBot").status != CrawlerStatus::Verified {
             assert!(
                 Instant::now() < deadline,
                 "updated crawler list was not applied"

@@ -24,6 +24,9 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
+        if self.path == "/crawler":
+            for key in ("X-Crawler-Status", "X-Crawler-Engine"):
+                self.send_header(key, ",".join(self.headers.get_all(key, [])))
         self.end_headers()
         self.wfile.write(b"upstream:" + body)
 
@@ -99,6 +102,19 @@ def run_case(temp, upstream_port, role, mode):
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
     source = source.replace('api_hosts = []', 'api_hosts = ["127.0.0.1"]')
+    source += '''
+[[crawlers.rules]]
+name = "test_local"
+user_agent_tokens = ["FixtureVerified"]
+dns_suffixes = []
+networks = ["127.0.0.1/32"]
+
+[[crawlers.rules]]
+name = "test_wait"
+user_agent_tokens = ["FixturePending"]
+dns_suffixes = []
+networks = ["192.0.2.0/24"]
+'''
     source = source.replace('cors_preflight_hosts = []', 'cors_preflight_hosts = ["127.0.0.1"]')
     source = source.replace('cors_preflight_origins = []', 'cors_preflight_origins = ["https://site.test"]')
     source = source.replace('cors_preflight_methods = []', 'cors_preflight_methods = ["POST"]')
@@ -133,7 +149,11 @@ error_log "{work}/nginx.error.log" notice; pid "{work}/nginx.pid";
 {pool}
 events {{ worker_connections 128; }}
 http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
-  server {{ listen 127.0.0.1:{port}; location / {{ proxy_pass http://127.0.0.1:{upstream_port}; }} }}
+  server {{ listen 127.0.0.1:{port}; location / {{
+    proxy_set_header X-Crawler-Status $botfilter_crawler_status;
+    proxy_set_header X-Crawler-Engine $botfilter_crawler_engine;
+    proxy_pass http://127.0.0.1:{upstream_port};
+  }} }}
 }}
 '''
     (work / "nginx.conf").write_text(config)
@@ -154,6 +174,17 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 time.sleep(0.05)
             else:
                 raise RuntimeError("nginx did not start")
+            for ua, expected in [
+                ("FixtureVerified", ("verified", "test_local")),
+                ("FixturePending", ("pending", "test_wait")),
+                *([("Browser", ("not_claimed", "none"))] if mode == "observe" else []),
+            ]:
+                probe = urllib.request.Request(base + "/crawler", headers={
+                    "User-Agent": ua, "X-Crawler-Status": "verified", "X-Crawler-Engine": "client",
+                })
+                with urllib.request.urlopen(probe, timeout=5) as response:
+                    actual = response.headers["X-Crawler-Status"], response.headers["X-Crawler-Engine"]
+                    assert actual == expected, (role, mode, ua, actual)
             if mode == "observe":
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
                     conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')

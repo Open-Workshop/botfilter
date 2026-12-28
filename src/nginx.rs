@@ -14,10 +14,11 @@ use ngx::{
     core::{Buffer, NgxStr, Status},
     ffi::{
         NGX_CONF_TAKE1, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
-        NGX_LOG_EMERG, NGX_PROCESS_HELPER, ngx_array_push, ngx_command_t, ngx_conf_t, ngx_cycle_t,
-        ngx_event_t, ngx_hash_key, ngx_http_finalize_request, ngx_http_get_variable,
-        ngx_http_handler_pt, ngx_http_module_t, ngx_http_phases_NGX_HTTP_ACCESS_PHASE,
-        ngx_http_read_client_request_body, ngx_http_request_t, ngx_int_t, ngx_log_t, ngx_module_t,
+        NGX_HTTP_VAR_NOCACHEABLE, NGX_LOG_EMERG, NGX_PROCESS_HELPER, ngx_array_push, ngx_command_t,
+        ngx_conf_t, ngx_cycle_t, ngx_event_t, ngx_hash_key, ngx_http_add_variable,
+        ngx_http_finalize_request, ngx_http_get_variable, ngx_http_handler_pt, ngx_http_module_t,
+        ngx_http_phases_NGX_HTTP_ACCESS_PHASE, ngx_http_read_client_request_body,
+        ngx_http_request_t, ngx_http_variable_value_t, ngx_int_t, ngx_log_t, ngx_module_t,
         ngx_shm_zone_t, ngx_str_t, ngx_thread_pool_get, ngx_thread_pool_t, ngx_thread_task_alloc,
         ngx_thread_task_post,
     },
@@ -29,7 +30,8 @@ use serde::Deserialize;
 use crate::{
     browser_check::{self, Submission},
     config::{EnforcementMode, NodeMode},
-    policy::{Action, Decision},
+    crawler::{CrawlerIdentity, MAX_ENGINE_LEN},
+    policy::{Action, CrawlerStatus, Decision},
     replay,
     runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
@@ -63,6 +65,24 @@ unsafe impl HttpModuleMainConf for Module {
 impl HttpModule for Module {
     fn module() -> &'static ngx_module_t {
         unsafe { &*ptr::addr_of!(ngx_http_botfilter_module) }
+    }
+
+    unsafe extern "C" fn preconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
+        for (mut name, field) in [
+            (ngx_string!("botfilter_crawler_status"), 0),
+            (ngx_string!("botfilter_crawler_engine"), 1),
+        ] {
+            let var =
+                unsafe { ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE as _) };
+            if var.is_null() {
+                return Status::NGX_ERROR.into();
+            }
+            unsafe {
+                (*var).get_handler = Some(crawler_variable);
+                (*var).data = field;
+            }
+        }
+        Status::NGX_OK.into()
     }
 
     unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
@@ -113,7 +133,7 @@ static mut COMMANDS: [ngx_command_t; 2] = [
 ];
 
 static CONTEXT: ngx_http_module_t = ngx_http_module_t {
-    preconfiguration: None,
+    preconfiguration: Some(Module::preconfiguration),
     postconfiguration: Some(Module::postconfiguration),
     create_main_conf: Some(Module::create_main_conf),
     init_main_conf: None,
@@ -265,6 +285,65 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
 
 unsafe extern "C" fn exit_process(_: *mut ngx_cycle_t) {
     WORKER.with(|worker| *worker.borrow_mut() = None);
+}
+
+// A single request-owned snapshot keeps both variables consistent even when a
+// DNS worker completes between proxy header evaluations. No allocation for humans.
+#[derive(Clone, Copy)]
+struct CrawlerContext {
+    status: CrawlerStatus,
+    engine: [u8; MAX_ENGINE_LEN],
+    len: usize,
+}
+
+fn store_crawler(request: &http::Request, identity: CrawlerIdentity<'_>) -> bool {
+    let Some(engine) = identity.engine else {
+        request.set_module_ctx(ptr::null_mut(), Module::module());
+        return true;
+    };
+    let mut ctx = CrawlerContext {
+        status: identity.status,
+        engine: [0; MAX_ENGINE_LEN],
+        len: engine.len(),
+    };
+    ctx.engine[..engine.len()].copy_from_slice(engine.as_bytes());
+    let storage = request.pool().alloc_type::<CrawlerContext>();
+    if storage.is_null() {
+        return false;
+    }
+    // The request pool owns the initialized, drop-free context until teardown.
+    unsafe { storage.write(ctx) };
+    request.set_module_ctx(storage.cast(), Module::module());
+    true
+}
+
+unsafe extern "C" fn crawler_variable(
+    raw: *mut ngx_http_request_t,
+    value: *mut ngx_http_variable_value_t,
+    field: usize,
+) -> ngx_int_t {
+    let request = unsafe { http::Request::from_ngx_http_request(raw) };
+    let ctx = request.get_module_ctx::<CrawlerContext>(Module::module());
+    let bytes: &[u8] = match (field, ctx) {
+        (1, Some(c)) => &c.engine[..c.len],
+        (1, None) => b"none",
+        _ => match ctx.map(|c| c.status).unwrap_or(CrawlerStatus::NotClaimed) {
+            CrawlerStatus::NotClaimed => b"not_claimed",
+            CrawlerStatus::Pending => b"pending",
+            CrawlerStatus::Verified => b"verified",
+            CrawlerStatus::Impersonated => b"impersonated",
+        },
+    };
+    // Values reference static data or the request pool. Do not cache a lookup
+    // made during the rewrite phase, before the access handler has run.
+    // NGINX may supply uninitialized space. Initialize all bitfields before setting them.
+    let mut out: ngx_http_variable_value_t = unsafe { std::mem::zeroed() };
+    out.data = bytes.as_ptr().cast_mut();
+    out.set_len(bytes.len() as u32);
+    out.set_valid(1);
+    out.set_no_cacheable(1);
+    unsafe { value.write(out) };
+    Status::NGX_OK.into()
 }
 
 unsafe extern "C" fn access_handler(raw: *mut ngx_http_request_t) -> ngx_int_t {
@@ -532,13 +611,19 @@ fn handle(request: &mut http::Request) -> Status {
             session: cookie.as_deref(),
             now,
         };
+        // Even a valid session or a policy exception must retain the crawler
+        // classification for upstream analytics. It does not grant account rights.
+        let crawler = runtime.identify_crawler(&initial);
+        if !store_crawler(request, crawler) {
+            return Status::NGX_ERROR;
+        }
         let mut decision = if trusted {
             Ok(Decision { action: Action::Allow, reason: "trusted_device".into(), policy_evaluated: false })
         } else if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
             Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
         } else if runtime.config().cors_preflight_allowed(host, &method, header(request, "origin"), header(request, "access-control-request-method")) {
             Ok(Decision { action: Action::Allow, reason: "cors_preflight".into(), policy_evaluated: false })
-        } else if let Some(decision) = runtime.precheck(&initial) {
+        } else if let Some(decision) = runtime.precheck(&initial, crawler.status) {
             Ok(decision)
         } else {
             let maximum = runtime.config().max_fingerprint_headers;
