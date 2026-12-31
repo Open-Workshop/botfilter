@@ -450,12 +450,17 @@ fn browser_result(
         .ok()
 }
 
-fn set_browser_result_cookie(request: &mut http::Request, runtime: &Runtime, result: &str) -> bool {
-    let domain = if runtime.config().cookie_domain.is_empty() {
+fn cookie_domain_attribute(request: &http::Request, shared: &str) -> String {
+    let domain = crate::config::cookie_domain_for(header(request, "host").unwrap_or(""), shared);
+    if domain.is_empty() {
         String::new()
     } else {
-        format!("; Domain={}", runtime.config().cookie_domain)
-    };
+        format!("; Domain={domain}")
+    }
+}
+
+fn set_browser_result_cookie(request: &mut http::Request, runtime: &Runtime, result: &str) -> bool {
+    let domain = cookie_domain_attribute(request, &runtime.config().cookie_domain);
     request
         .add_header_out(
             "Set-Cookie",
@@ -1421,11 +1426,7 @@ fn set_session_cookie(
     domain: &str,
     session: &str,
 ) -> bool {
-    let domain = if domain.is_empty() {
-        String::new()
-    } else {
-        format!("; Domain={domain}")
-    };
+    let domain = cookie_domain_attribute(request, domain);
     request
         .add_header_out(
             "Set-Cookie",

@@ -480,6 +480,18 @@ pub fn parse_origin(value: &str) -> anyhow::Result<url::Url> {
     Ok(url)
 }
 
+/// Issuers may serve unrelated sites as well. Never widen the configured
+/// sharing boundary to their common parent or send an invalid Domain.
+#[cfg(any(feature = "nginx-module", test))]
+pub(crate) fn cookie_domain_for<'a>(host: &str, domain: &'a str) -> &'a str {
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+    if !domain.is_empty() && domain_covers(host, domain) {
+        domain
+    } else {
+        ""
+    }
+}
+
 fn domain_covers(host: &str, domain: &str) -> bool {
     host.eq_ignore_ascii_case(domain)
         || host.len() > domain.len()
@@ -490,6 +502,24 @@ fn domain_covers(host: &str, domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_are_host_only_outside_the_shared_domain() {
+        let shared = "workshop.example.test";
+        for host in [shared, "API.WORKSHOP.example.test.:443"] {
+            assert_eq!(cookie_domain_for(host, shared), shared);
+        }
+        for host in [
+            "example.test",
+            "status.example.test",
+            "notworkshop.example.test",
+            "workshop.example.test.invalid",
+            "",
+        ] {
+            assert_eq!(cookie_domain_for(host, shared), "");
+        }
+        assert_eq!(cookie_domain_for(shared, ""), "");
+    }
 
     #[test]
     fn example_is_complete_and_resolves_relative_paths() {

@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     browser_source.write_text((root / 'web/browser-check.js').read_text())
     source = (root / "examples/botfilter.toml").read_text()
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1", "localhost"]')
+    # This additional website is outside the configured shared cookie domain.
+    source = source.replace('cookie_domain = ""', 'cookie_domain = "workshop.example.test"')
     source = re.sub(r'\n\[\[crawlers\.rules\]\]\nname = "(?:duckduckgo|openai_search|apple|naver|seznam|perplexity_search|claude_search)".*?(?=\n\[\[crawlers\.rules\]\]|\Z)', '', source, flags=re.S)
     for old, new in {
         "policy.lua": temp / "policy.lua",
@@ -144,6 +146,7 @@ http {{
                     assert page.count(b'data-background=') == 1 and b"<title>demo" in page, page[:120]
                     assert "no-store" in response.headers["Cache-Control"]
                     assert "HttpOnly" in response.headers["Set-Cookie"]
+                    assert "Domain=" not in response.headers["Set-Cookie"]
                     marker = response.headers["Set-Cookie"].split(";", 1)[0]
                     check_id = re.search(rb'data-background="([A-Za-z0-9_-]+)"', page).group(1).decode()
                     return marker, check_id
@@ -156,6 +159,7 @@ http {{
                                                       "Sec-Fetch-Site": "same-origin", "User-Agent": clean["User-Agent"]})
                 try:
                     with urllib.request.urlopen(req, timeout=3) as response:
+                        assert "Domain=" not in response.headers["Set-Cookie"]
                         return response.status, response.headers["Set-Cookie"].split(";", 1)[0], json.load(response)
                 except urllib.error.HTTPError as error:
                     return error.code, (error.headers.get("Set-Cookie") or "").split(";", 1)[0], error.read()
@@ -222,6 +226,7 @@ http {{
         check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
         with urllib.request.urlopen(check, timeout=2) as response:
             result_cookie = response.headers['Set-Cookie']
+            assert 'Domain=' not in result_cookie
             assert result_cookie.startswith('botfilter_check=') and 'HttpOnly' in result_cookie
         request.add_header('Cookie', result_cookie.split(';', 1)[0])
         try:
@@ -243,6 +248,7 @@ http {{
         check = urllib.request.Request(base + '/__botfilter/browser-check', data=payload, headers={'User-Agent': 'Chrome/140.0', 'Content-Type': 'application/json'})
         with urllib.request.urlopen(check, timeout=2) as response:
             session = response.headers['Set-Cookie']
+            assert 'Domain=' not in session
             assert session.startswith('botfilter=') and 'HttpOnly' in session
         request.add_header('Cookie', session.split(';', 1)[0])
         with urllib.request.urlopen(request, timeout=2) as response:
@@ -338,6 +344,7 @@ http {{
         assert len(cookies) == 1, attempts
         assert all(isinstance(value, str) or value in (403, 503) for value in attempts), attempts
         cookie = cookies[0]
+        assert 'Domain=' not in cookie
         assert "HttpOnly" in cookie and "Secure" in cookie
         try:
             verify(points)
