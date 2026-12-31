@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "secret").write_bytes(os.urandom(32))
     policy = (root / "examples/policy.lua").read_text()
     policy = policy.replace('return function(request)', '''return function(request)
-    if request.stage == "request" or request.stage == "browser_check" then request.country = "SG" end''', 1)
+    if request.stage == "request" then request.country = "SG" end''', 1)
     (temp / "policy.lua").write_text(policy)
     browser_source = temp / 'browser-check.js'
     browser_source.write_text((root / 'web/browser-check.js').read_text())
@@ -129,13 +129,13 @@ http {{
             page = error.read().decode()
             assert "Проверяем браузер" in page
         ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
-        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1366, "screen_height": 1366}}).encode()
         check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
         assert json.loads(forbidden(check)) == {"error": "denied"}
         assert json.loads(forbidden(check)) == {"error": "denied"}
         # A non-automated risk profile can still escalate to a CAPTCHA on a new flow.
         ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', forbidden(request)).group(1)
-        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": False, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": False, "languages": 2, "screen_width": 1366, "screen_height": 1366}}).encode()
         check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
         with urllib.request.urlopen(check, timeout=2) as response:
             result_cookie = response.headers['Set-Cookie']
@@ -156,7 +156,7 @@ http {{
             assert error.code == 403
             page = error.read().decode()
         ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
-        payload = json.dumps({'ticket': ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 1920, 'screen_height': 1080}}).encode()
+        payload = json.dumps({'ticket': ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 393, 'screen_height': 895}}).encode()
         check = urllib.request.Request(base + '/__botfilter/browser-check', data=payload, headers={'User-Agent': 'Chrome/140.0', 'Content-Type': 'application/json'})
         with urllib.request.urlopen(check, timeout=2) as response:
             session = response.headers['Set-Cookie']

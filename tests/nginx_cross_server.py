@@ -56,8 +56,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
             policy = (root / "examples/policy.lua").read_text()
             policy = policy.replace('return function(request)', '''return function(request)
     if request.stage == "request" and request.path == "/captcha-test" then return { action = "challenge", reason = "browser_test" } end
-    if request.stage == "request" and request.path == "/mod/2" then return { action = "check", reason = "redirect_test" } end
-    if request.stage == "browser_check" then request.country = "US" end''', 1)
+    if request.stage == "request" and request.path == "/mod/2" then return { action = "check", reason = "redirect_test" } end''', 1)
             (work / "policy.lua").write_text(policy)
             source = (root / "examples/botfilter.toml").read_text()
             source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["issuer.bf.test", "storage.bf.test"]')

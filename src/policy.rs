@@ -532,6 +532,94 @@ mod tests {
     }
 
     #[test]
+    fn screen_check_uses_complete_pairs_in_either_orientation() {
+        let policy = Policy::new(
+            include_str!("../examples/policy.lua"),
+            2_097_152,
+            50_000,
+            vec![],
+        )
+        .unwrap();
+        let context = BrowserCheckContext {
+            country: Some("SG".into()),
+            asn: None,
+            direct: true,
+        };
+        let check = |screen_width, screen_height, webdriver| {
+            let signals = BrowserCheckSignals {
+                webdriver,
+                languages: 2,
+                screen_width,
+                screen_height,
+            };
+            policy
+                .decide_browser_check("browser", &context, &signals)
+                .unwrap()
+        };
+        for (w, h) in [
+            (800, 600),
+            (1280, 1024),
+            (1366, 768),
+            (1680, 1050),
+            (1920, 1080),
+            (1536, 864),
+            (1707, 960),
+            (1707, 1067),
+            (1097, 617),
+            (2195, 1235),
+            (2560, 1600),
+            (3440, 1440),
+            (3840, 1600),
+            (5120, 2160),
+            (7680, 2160),
+            (6016, 3384),
+            (6144, 3456),
+            (7680, 4320),
+            (3024, 1964),
+            (1512, 982),
+            (280, 653),
+            (320, 568),
+            (360, 800),
+            (375, 812),
+            (393, 895),
+            (412, 915),
+            (440, 956),
+            (673, 841),
+            (744, 1133),
+            (834, 1194),
+            (1024, 1366),
+        ] {
+            assert_eq!(check(w, h, false).action, Action::Allow, "{w}x{h}");
+            assert_eq!(check(h, w, false).action, Action::Allow, "{h}x{w}");
+        }
+        for (w, h) in [
+            (1366, 1366),
+            (1600, 1600),
+            (1280, 1280),
+            (1024, 1024),
+            (0, 0),
+            (1920, 0),
+            (0, 1080),
+            (u32::MAX, 1),
+            (1920, 768),
+            (1234, 567),
+            (1366, 1080),
+            (1280, 1200),
+        ] {
+            let decision = check(w, h, false);
+            assert_eq!(decision.action, Action::Challenge, "{w}x{h}");
+            assert_eq!(decision.reason, "unrecognized_screen_size");
+            assert_eq!(check(h, w, false).action, Action::Challenge, "{h}x{w}");
+            assert_eq!(check(w, h, true).action, Action::Deny);
+        }
+        // CAPTCHA verification must not run the screen-size check again.
+        assert_eq!(
+            policy.decide_browser("browser", false, 2).unwrap().action,
+            Action::Allow
+        );
+    }
+
+    #[test]
     fn lua_receives_observed_header_names_and_truncation() {
         let script = "return function(r) if r.header_names[1] == 'accept' and not r.header_names_truncated then return {action='challenge', reason='order'} end return {action='allow', reason='unknown'} end";
         let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();

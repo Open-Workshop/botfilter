@@ -41,10 +41,9 @@ Lua может вернуть `check` для GET-запроса, котором�
 Статистика автоматического этапа доступна в `botfilter.browser_check_offered`,
 `botfilter.browser_check_passed`, `botfilter.browser_check_escalated` и `botfilter.browser_check_denied`.
 
-Пример политики учитывает совместное появление сетевых и браузерных признаков.
-Размер экрана и отсутствие Referer используются как косвенные признаки.
-Согласованные исключения проверяются до Lua-политики. Регистрация событий
-автоматического этапа доступна через тот же сборщик логов.
+На этапе `browser_check` политика сверяет пару `screen.width` и `screen.height` в [CSS-пикселях](https://developer.mozilla.org/en-US/docs/Web/API/Screen/width) в обеих ориентациях. Неизвестный, нулевой или квадратный размер ведёт к CAPTCHA. Причина `unrecognized_screen_size` записывается в `outcome_detail` события `botfilter.browser_check_escalated`. Признак автоматизации по-прежнему даёт отказ до этой проверки. При решении CAPTCHA размер повторно не оценивается.
+
+Список в `examples/policy.lua` собирается при загрузке политики. Ключ в таблицах — короткая сторона, значения — соответствующие длинные стороны. В `panels` добавляются физические разрешения (включая [сверхширокие мониторы](https://www.samsung.com/us/monitors/monitor-buying-guide/how-to-select-by-resolution/)), в `scales` — коэффициенты масштабирования в процентах, включая [системные масштабы Windows](https://learn.microsoft.com/en-us/windows/win32/api/shtypes/ne-shtypes-device_scale_factor). Для каждой стороны результат округляется до ближайшего целого. Таблица `logical` дополняет их готовыми размерами телефонов, планшетов, складных устройств и рабочих столов с нестандартным масштабом, в том числе по агрегатам Rybbit. Новые пары добавляются вручную.
 
 Пример распознаёт официальные User-Agent основных роботов Google, Bing,
 Яндекса, DuckDuckGo, Yahoo, Baidu и OAI-SearchBot. Подлинность проверяется по
