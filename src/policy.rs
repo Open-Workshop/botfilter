@@ -85,12 +85,16 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn is_api_bot(&self, path: &str, user_agent: &str) -> bool {
+    fn is_api_path(&self, path: &str) -> bool {
         self.api_prefixes
             .iter()
             .any(|prefix| path_matches(path, prefix))
-            && is_declared_api_bot(user_agent)
     }
+
+    pub fn is_api_bot(&self, path: &str, user_agent: &str) -> bool {
+        is_declared_api_bot(user_agent) && self.is_api_path(path)
+    }
+
     pub fn new(
         script: &str,
         memory_bytes: usize,
@@ -181,7 +185,7 @@ impl Policy {
                 HintMatch::Unknown => "unknown",
             },
             request.direct,
-            request.website,
+            request.website && !self.is_api_path(request.path),
         ))?;
         Self::parse_decision(result)
     }
@@ -434,6 +438,44 @@ mod tests {
     }
 
     #[test]
+    fn regional_check_leaves_non_page_routes_to_regular_policy() {
+        let policy = Policy::new(
+            include_str!("../examples/policy.lua"),
+            2_000_000,
+            50_000,
+            vec!["/api".into(), "/v2".into()],
+        )
+        .unwrap();
+        let mut req = request("Firefox/140.0", "/", CrawlerStatus::NotClaimed);
+        req.asn = None;
+        req.country = Some("SG");
+        req.direct = true;
+        req.header_names = &["accept-language", "sec-fetch-mode"];
+        for path in [
+            "/api",
+            "/api/catalog",
+            "/v2/mods",
+            "/healthz",
+            "/mod/42/download",
+            "/robots.txt",
+            "/sitemaps/mods-1.xml",
+            "/favicon.ico",
+            "/_app/immutable",
+            "/static/font.woff2",
+            "/assets/image",
+            "/mod/42/__data.json",
+        ] {
+            req.path = path;
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow, "{path}");
+        }
+        req.path = "/apiary";
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+        req.path = "/api/catalog";
+        req.header_names = &[];
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
+    }
+
+    #[test]
     fn lua_can_evaluate_browser_signals_after_challenge() {
         let script = "return function(r) if r.stage == 'verification' and r.webdriver then return {action='deny', reason='automation'} end return {action='allow', reason='ok'} end";
         let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
@@ -464,10 +506,12 @@ mod tests {
         for country in ["CN", "SG", "US"] {
             req.country = Some(country);
             req.direct = true;
-            req.path = "/mod/1";
-            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
-            req.path = "/";
-            assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+            for path in ["/", "/mod/1.html", "/modpack/2/", "/user/1/mods", "/mod/1"] {
+                req.path = path;
+                let result = policy.decide(&req).unwrap();
+                assert_eq!(result.action, Action::Check, "{country} {path}");
+                assert_eq!(result.reason, "direct_network_profile");
+            }
             req.has_valid_session = true;
             assert_eq!(policy.decide(&req).unwrap().reason, "valid_session");
             req.has_valid_session = false;

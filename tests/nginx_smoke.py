@@ -109,18 +109,21 @@ http {{
                 return error.read().decode()
 
         clean = {"User-Agent": "Chrome/140.0", "Accept-Language": "en", "Sec-Fetch-Mode": "navigate", "Accept": "text/html"}
-        for path, headers in [("/mod/2", clean), ("/", {**clean, "Referer": "https://example.org/"})]:
-            with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=3) as response:
+        for path in ["/", "/mod/2?build=123"]:
+            page = forbidden(urllib.request.Request(base + path, headers=clean))
+            assert "Проверяем браузер" in page and "data-ticket" in page
+            referred = {**clean, "Referer": "https://example.org/"}
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers=referred), timeout=3) as response:
                 assert response.read() == b"ok"
                 warm = response.headers["Set-Cookie"].split(";", 1)[0]
-            with urllib.request.urlopen(urllib.request.Request(base + "/", headers={**clean, "Cookie": warm}), timeout=3) as response:
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers={**clean, "Cookie": warm}), timeout=3) as response:
                 assert response.read() == b"ok"
         for headers in [{**clean, "User-Agent": "Mozilla/5.0 HeadlessChrome/140.0"},
                         {**clean, "Sec-CH-UA": '"HeadlessChrome";v="140"', "Cookie": warm}]:
             for path in ["/", "/mod/1", "/__botfilter/challenge"]:
                 page = forbidden(urllib.request.Request(base + path, headers=headers))
                 assert "data-ticket" not in page and "data-flow" not in page and "image_data_url" not in page
-        request = urllib.request.Request(base + "/?test=1", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
+        request = urllib.request.Request(base + "/mod/2?test=1", headers={**clean, "User-Agent": "Firefox/140.0"})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError("expected a challenge")
@@ -148,7 +151,7 @@ http {{
             assert error.code == 403
             assert 'Проверим, что вы человек' in error.read().decode()
         # A separate benign browser check should continue without a CAPTCHA.
-        request = urllib.request.Request(base + '/', headers={'User-Agent': 'Chrome/140.0'})
+        request = urllib.request.Request(base + '/mod/1?version=3', headers=clean)
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError('expected automatic check')
@@ -164,13 +167,15 @@ http {{
         request.add_header('Cookie', session.split(';', 1)[0])
         with urllib.request.urlopen(request, timeout=2) as response:
             assert response.read() == b'ok'
-        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0"})
+        # With a referrer, suspicious requests still follow normal CAPTCHA policy.
+        referred = {"Referer": "https://example.org/"}
+        request = urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": "Chrome/140.0"})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError("browser claim without expected request headers was not challenged")
         except urllib.error.HTTPError as error:
             assert error.code == 403
-        request = urllib.request.Request(base + "/mod/1", headers={"User-Agent": "Chrome/140.0", "Accept": "*/*", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
+        request = urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": "Chrome/140.0", "Accept": "*/*", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError("inconsistent navigation headers were not passed to policy")
@@ -180,7 +185,7 @@ http {{
             assert len(response.read()) > 1000
         ua = "Firefox/140.0"
         def new_flow():
-            page = forbidden(urllib.request.Request(base + "/mod/1", headers={"User-Agent": ua}))
+            page = forbidden(urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": ua}))
             return re.search(r'data-flow="([A-Za-z0-9_-]+)"', page).group(1)
 
         def issue(flow, webdriver=False):
