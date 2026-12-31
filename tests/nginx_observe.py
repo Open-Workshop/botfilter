@@ -31,6 +31,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"<html><head></head><body>bot</body></html>" if self.path == "/crawler" or (self.path == "/allow" and self.headers.get("X-Test-HTML")) else b"upstream:" + body)
 
     do_GET = handle_request
+    do_HEAD = handle_request
     do_POST = handle_request
     do_OPTIONS = handle_request
 
@@ -67,6 +68,46 @@ def events(path):
     return result
 
 
+SITE = "openworkshop.miskler.ru"
+API = "api." + SITE
+STORAGE = "storage." + SITE
+ARCHIVES = [
+    ("GET", SITE, "/mod/42/download?build=7"),
+    ("HEAD", "www." + SITE, "/mod/42/download/"),
+    ("POST", API, "/mods/42/download-url?build_id=7"),
+    ("GET", STORAGE, "/download/archive/mods/42/builds/7"),
+    ("HEAD", STORAGE, "/download/archive/mods/42/builds/7"),
+]
+OTHER = [
+    ("GET", SITE, "/mod/42?build=7"),
+    ("OPTIONS", API, "/mods/42/download-url"),
+    ("GET", STORAGE, "/download/resource/mods/42/banner.jpg"),
+    ("GET", STORAGE, "/download/avatar/users/1"),
+    ("GET", "status.miskler.ru", "/mod/42/download"),
+    ("GET", "miskler.ru", "/download/archive/mods/42/builds/7"),
+]
+
+
+def check_downloads(base, ua, mode):
+    for method, host, path in ARCHIVES + OTHER:
+        deny = mode == "enforce" and (method, host, path) in ARCHIVES
+        probe = urllib.request.Request(base + path, method=method, headers={
+            "Host": host, "User-Agent": ua, "X-Botfilter-Archive-Request": "0" if deny else "1",
+        })
+        try:
+            response = urllib.request.urlopen(probe, timeout=5)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            assert response.status == (403 if deny else 200), (mode, ua, path, response.status)
+            assert "Location" not in response.headers and "Set-Cookie" not in response.headers
+            body = response.read()
+            if deny:
+                assert b"upstream:" not in body and b"data-background=" not in body
+            elif method != "HEAD":
+                assert body == b"upstream:", (ua, path, body[:100])
+
+
 def run_case(temp, upstream_port, role, mode):
     work = temp / (role + "-" + mode)
     work.mkdir()
@@ -100,7 +141,8 @@ def run_case(temp, upstream_port, role, mode):
     }.items():
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
-    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1", "localhost"]')
+    hosts = sorted({host for _, host, _ in ARCHIVES + OTHER} | {"127.0.0.1", "localhost"})
+    source = source.replace('monitored_hosts = ["example.test"]', f'monitored_hosts = {json.dumps(hosts)}')
     source = source.replace('api_hosts = []', 'api_hosts = ["127.0.0.1"]')
     source += '''
 [[crawlers.rules]]
@@ -151,6 +193,7 @@ error_log "{work}/nginx.error.log" notice; pid "{work}/nginx.pid";
 {pool}
 events {{ worker_connections 128; }}
 http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
+  include "{ROOT / 'examples/ow-archive-requests.conf'}";
   server {{ listen 127.0.0.1:{port}; location / {{
     {injection}
     proxy_set_header X-Crawler-Status $botfilter_crawler_status;
@@ -189,6 +232,19 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     actual = response.headers["X-Crawler-Status"], response.headers["X-Crawler-Engine"]
                     assert actual == expected, (role, mode, ua, actual)
                     assert "Set-Cookie" not in response.headers and b"data-background=" not in response.read()
+                if expected[0] in ("verified", "pending"):
+                    check_downloads(base, ua, mode)
+            if mode == "enforce":
+                for _ in range(100):
+                    denied = [e["reason"] for e in events(work / "nginx.error.log")
+                              if e.get("actual_action") == "deny" and e.get("reason", "").startswith("crawler_archive_")]
+                    if len(denied) >= 2 * len(ARCHIVES):
+                        break
+                    time.sleep(.05)
+                for status in ("verified", "pending"):
+                    assert denied.count("crawler_archive_" + status) == len(ARCHIVES), denied
+                if role != "standalone":
+                    return
             if mode == "observe":
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
                     conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')
@@ -278,6 +334,8 @@ with tempfile.TemporaryDirectory(prefix="botfilter-observe-") as temp:
         run_case(pathlib.Path(temp), upstream.server_port, "issuer", "observe")
         run_case(pathlib.Path(temp), upstream.server_port, "validator", "observe")
         run_case(pathlib.Path(temp), upstream.server_port, "standalone", "enforce")
+        run_case(pathlib.Path(temp), upstream.server_port, "issuer", "enforce")
+        run_case(pathlib.Path(temp), upstream.server_port, "validator", "enforce")
     finally:
         upstream.shutdown()
         upstream.server_close()
