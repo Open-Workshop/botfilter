@@ -16,13 +16,16 @@ async function backgroundCheck(id) {
   }
 }
 
-async function check() {
+async function check(main) {
+  const text = main.dataset;
   const attempt = 'botfilter:browser-check:' + location.pathname + location.search;
   try {
     const previous = Number(sessionStorage.getItem(attempt));
     if (previous && Date.now() - previous < 15000) {
       sessionStorage.removeItem(attempt);
-      throw new Error('Проверка не сохранилась. Проверьте, разрешены ли cookie, и обновите страницу.');
+      main.querySelector('i').remove();
+      main.querySelector('p').textContent = text.cookies;
+      return;
     }
   } catch (error) {
     if (!(error instanceof DOMException)) throw error;
@@ -34,13 +37,11 @@ async function check() {
     body: JSON.stringify({ ticket: script.dataset.ticket, signals }),
   });
   if (response.status === 403) {
-    document.title = 'Доступ ограничен';
-    const status = document.querySelector('[role=status]');
-    status.textContent = 'Доступ ограничен.';
-    document.querySelector('main').replaceChildren(status);
+    document.title = text.denied;
+    main.textContent = text.denied;
     return;
   }
-  if (!response.ok) throw new Error('Проверка временно недоступна. Обновите страницу.');
+  if (!response.ok) throw new Error();
   try { sessionStorage.setItem(attempt, String(Date.now())); } catch {}
   window.location.reload();
 }
@@ -49,7 +50,10 @@ if (script.dataset.background) {
   backgroundCheck(script.dataset.background).catch(() => {
     // The server retains the original deadline. A later navigation can retry.
   });
-} else check().catch(error => {
-  document.querySelector('progress').hidden = true;
-  document.querySelector('[role=status]').textContent = error.message || 'Не удалось проверить браузер.';
-});
+} else {
+  const main = document.querySelector('main');
+  check(main).catch(() => {
+    main.querySelector('i').remove();
+    main.querySelector('p').textContent = main.dataset.error;
+  });
+}

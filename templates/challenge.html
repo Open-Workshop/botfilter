@@ -1,32 +1,38 @@
 <!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Проверка браузера — Open Workshop</title>
-  <style>
-    body { font: 16px system-ui, sans-serif; color: #242331; background: #f5f4fa; margin: 0; }
-    main { background: white; max-width: 34rem; margin: 7vh auto; padding: 2rem; border-radius: 1rem; box-shadow: 0 4px 24px #23204416; }
-    img { display: block; max-width: 100%; margin: 1rem 0; } #{{BOTFILTER_IMAGE}} { cursor: crosshair; margin: 0; }
-    #{{BOTFILTER_FRAME}} { position: relative; display: inline-block; max-width: 100%; }
-    .{{BOTFILTER_MARKER}} { position: absolute; transform: translate(-50%, -50%); border-radius: 50%; background: #4936b5; color: white; font-weight: bold; width: 1.4rem; height: 1.4rem; text-align: center; line-height: 1.4rem; pointer-events: none; }
-    button { font: inherit; padding: .6rem 1rem; margin: .25rem .4rem .25rem 0; cursor: pointer; }
-    p { line-height: 1.5; } #{{BOTFILTER_STATUS}} { min-height: 3em; }
-  </style>
-  <script src="{{BOTFILTER_PREFIX}}/challenge.js" data-bindings="{{BOTFILTER_BINDINGS}}" data-flow="{{BOTFILTER_FLOW}}" defer></script>
-</head>
-<body><main>
-  <section hidden>
-  <h1>Проверим, что вы человек</h1>
-  <p>Нажмите на символы на большой картинке в том порядке, в котором они показаны на маленькой.</p>
-  <img id="{{BOTFILTER_PROMPT}}" alt="Символы, которые нужно выбрать по порядку">
-  <div id="{{BOTFILTER_FRAME}}"><img id="{{BOTFILTER_IMAGE}}" alt="Картинка с символами для выбора"></div>
-  </section>
-  <p id="{{BOTFILTER_STATUS}}" role="status" aria-live="polite">Проверяем браузер…</p>
-  <section hidden>
-  <button id="{{BOTFILTER_SUBMIT}}" type="button" disabled>Проверить</button>
-  <button id="{{BOTFILTER_RESET}}" type="button">Очистить выбор</button>
-  </section>
-  <p>Вы бот? Вы можете обращаться к API без регистрации. Подробнее — на странице <a href="https://openworkshop.miskler.ru/apis">API</a>.</p>
-  <noscript><p>Для проверки нужен JavaScript. Для автоматических запросов используйте API.</p></noscript>
-</main></body></html>
+<html lang="{{i:lang}}">
+<meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>{{i:title}}</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px/1.4 system-ui;margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:light-dark(#f5f6f8,#151619)}
+main{width:min(300px,100% - 64px);padding:24px;border:1px solid #8994a43d;border-radius:18px;background:light-dark(white,#202226)}
+h1{font-size:21px;margin:0 0 8px}
+p{font-size:15px;opacity:.8;margin:0}
+img{display:block;max-width:100%;margin:auto;border-radius:7px;user-select:none}
+section>img{margin:16px auto 12px;outline:1px solid #8994a44d}
+div{position:relative;width:fit-content;max-width:100%;margin:auto;cursor:crosshair;touch-action:manipulation}
+.{{BOTFILTER_MARKER}}{position:absolute;transform:translate(-50%,-50%);border-radius:50%;background:white;color:#141824;box-shadow:0 0 0 2px #141824;font:bold 14px/22px system-ui;width:22px;text-align:center;pointer-events:none}
+footer{display:flex;gap:10px;margin-top:18px}
+button{flex:1;background:none;color:inherit;font:600 15px system-ui;border:1px solid #8994a46b;border-radius:9px;min-height:44px;cursor:pointer}
+button+button{background:CanvasText;color:Canvas;border:0}
+button:disabled{opacity:.55;cursor:default}
+button:enabled:hover{filter:brightness(.85);box-shadow:inset 0 0 0 1px}
+[role]:not(:empty){text-align:center}
+section:not([hidden])+p:not(:empty){margin-top:12px}
+</style>
+<script src="{{BOTFILTER_PREFIX}}/challenge.js" data-bindings="{{BOTFILTER_BINDINGS}}" data-flow="{{BOTFILTER_FLOW}}" defer></script>
+<main data-error="{{i:error}}" data-busy="{{i:busy}}" data-retry="{{i:retry}}" data-denied="{{i:denied}}" data-again="{{i:again}}">
+<section hidden>
+<h1>{{i:title}}</h1>
+<p>{{i:instruction}}</p>
+<img id="{{BOTFILTER_PROMPT}}" alt="{{i:order}}" draggable=false>
+<div id="{{BOTFILTER_FRAME}}"><img id="{{BOTFILTER_IMAGE}}" alt="{{i:image}}" draggable=false></div>
+</section>
+<p id="{{BOTFILTER_STATUS}}" role=status aria-live=polite>{{i:check}}…</p>
+<section hidden><footer>
+<button id="{{BOTFILTER_RESET}}" disabled>{{i:reset}}</button>
+<button id="{{BOTFILTER_SUBMIT}}" disabled>{{i:submit}}</button>
+</footer></section>
+<noscript><style>p{display:none}</style>{{i:js}}</noscript>
+</main>

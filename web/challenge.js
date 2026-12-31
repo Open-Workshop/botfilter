@@ -11,6 +11,8 @@ const frame = document.getElementById(frameId);
 const prompt = document.getElementById(promptId);
 const button = document.getElementById(buttonId);
 const reset = document.getElementById(resetId);
+const main = document.querySelector('main');
+const text = main.dataset;
 const choices = [];
 const markers = [];
 let ticket;
@@ -18,13 +20,16 @@ let solution;
 let returnTo;
 
 function show(message) { status.textContent = message; }
-function update() { button.disabled = !ticket || !solution || choices.length === 0; }
+function update() {
+  reset.disabled = !choices.length;
+  button.disabled = !ticket || !solution || reset.disabled;
+}
 
 function denied() {
   ticket = undefined;
-  document.title = 'Доступ ограничен';
-  document.querySelector('main').replaceChildren(status);
-  show('Доступ ограничен.');
+  document.title = text.denied;
+  main.replaceChildren(status);
+  show(text.denied);
 }
 
 async function reportVisibleTask() {
@@ -49,17 +54,17 @@ async function getChallenge(url) {
     if (response.status !== 503) return response;
     const policy = await response.json();
     if (!Number.isInteger(policy.retry_attempts) || policy.retry_attempts < 0 || policy.retry_attempts > 10 ||
-        !Number.isInteger(policy.retry_ms) || policy.retry_ms < 100 || policy.retry_ms > 5000) throw new Error('Проверка временно недоступна.');
+        !Number.isInteger(policy.retry_ms) || policy.retry_ms < 100 || policy.retry_ms > 5000) throw new Error();
     if (retries === undefined) retries = policy.retry_attempts;
-    if (retries-- <= 0) throw new Error('Проверка временно недоступна. Попробуйте позже.');
-    show('Готовим задание…');
+    if (retries-- <= 0) return null;
+    show(text.busy);
     await new Promise(resolve => setTimeout(resolve, policy.retry_ms));
   }
 }
 
 image.addEventListener('click', event => {
   const box = image.getBoundingClientRect();
-  if (!box.width || !box.height || choices.length >= 16) return;
+  if (!ticket || !box.width || !box.height || choices.length >= 16) return;
   choices.push({
     x: Math.floor((event.clientX - box.left) * image.naturalWidth / box.width),
     y: Math.floor((event.clientY - box.top) * image.naturalHeight / box.height),
@@ -71,27 +76,39 @@ image.addEventListener('click', event => {
   marker.style.top = `${100 * (event.clientY - box.top) / box.height}%`;
   frame.appendChild(marker);
   markers.push(marker);
-  show(`Выбрано символов: ${choices.length}. Нажмите «Проверить», когда закончите.`);
+  show('');
   update();
 });
 
-reset.addEventListener('click', () => { choices.length = 0; markers.splice(0).forEach(marker => marker.remove()); show('Выбор очищен.'); update(); });
+reset.addEventListener('click', () => { choices.length = 0; markers.splice(0).forEach(marker => marker.remove()); show(''); update(); });
 
 button.addEventListener('click', async () => {
-  button.disabled = true;
-  show('Проверяем ответ…');
+  button.disabled = reset.disabled = true;
+  show(text.busy);
+  const submitted = ticket;
+  ticket = undefined;
   try {
     const response = await fetch(new URL('verify', endpoint), {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket, points: choices, solution,
+      body: JSON.stringify({ ticket: submitted, points: choices, solution,
         browser_signals: browserSignals() }),
     });
-    if (response.status === 403 && (await response.json()).error === 'denied') return denied();
-    if (!response.ok) throw new Error('Проверка не прошла. Обновите страницу и попробуйте ещё раз.');
+    if (response.status === 403) {
+      if ((await response.json()).error === 'denied') return denied();
+      ticket = submitted;
+      update();
+      show(text.again);
+      return;
+    }
+    if (!response.ok) throw new Error();
     if (returnTo) window.location.replace(returnTo);
     else window.location.reload();
-  } catch (error) { show(error.message || 'Не удалось выполнить проверку.'); update(); }
+  } catch {
+    ticket = submitted;
+    show(text.error);
+    update();
+  }
 });
 
 async function prepare() {
@@ -102,22 +119,23 @@ async function prepare() {
       if (returnToken) challengeUrl.searchParams.set('return_token', returnToken);
     }
     const response = await getChallenge(challengeUrl);
+    if (!response) return show(text.retry);
     if (response.status === 403) return denied();
-    if (!response.ok) throw new Error('Не удалось получить задание. Обновите страницу.');
+    if (!response.ok) throw new Error();
     const challenge = await response.json();
     ticket = challenge.ticket;
     if (challenge.return_to) {
       const destination = new URL(challenge.return_to);
-      if (destination.protocol !== 'https:') throw new Error('Недопустимый адрес возврата.');
+      if (destination.protocol !== 'https:') throw new Error();
       returnTo = destination.href;
     }
     image.src = challenge.image_data_url;
     prompt.src = challenge.prompt_data_url;
     await reportVisibleTask();
-    show('Нажмите на символы в том порядке, в котором они показаны сверху.');
+    show('');
     solution = await solve(challenge.altcha);
-    if (!solution) throw new Error('Не удалось завершить проверку. Обновите страницу.');
+    if (!solution) throw new Error();
     update();
-  } catch (error) { show(error.message || 'Не удалось получить задание.'); }
+  } catch { ticket = undefined; show(text.error); }
 }
 prepare();

@@ -127,9 +127,22 @@ http {{
                 return error.read().decode()
 
         clean = {"User-Agent": "Chrome/140.0", "Accept-Language": "en", "Sec-Fetch-Mode": "navigate", "Accept": "text/html"}
+        for preference, tag, heading in (
+            ("ru-RU,en;q=0.5", "ru", "Доступ ограничен"),
+            ("en;q=0.3,zh-CN;q=0.9", "zh-Hans", "访问受限"),
+            ("fr", "en", "Access denied"),
+        ):
+            probe = {"User-Agent": "HeadlessChrome/140.0", "Accept-Language": preference}
+            page = forbidden(urllib.request.Request(base + "/", headers=probe))
+            assert f'lang="{tag}"' in page and heading in page, page
+            assert len(page.encode()) <= 400 and "<script" not in page
+        probe = {"User-Agent": "ExampleAgent", "Accept-Language": "zh-CN", "Referer": "https://example.org/"}
+        page = forbidden(urllib.request.Request(base + "/", headers=probe))
+        assert 'lang="zh-Hans"' in page and 'data-flow=' in page and '请完成验证' in page
+        assert '{{' not in page and 'Open Workshop' not in page
         for path in ["/", "/mod/2?build=123"]:
             page = forbidden(urllib.request.Request(base + path, headers=clean))
-            assert "Проверяем браузер" in page and "data-ticket" in page
+            assert "Checking your browser" in page and "data-ticket" in page
             referred = {**clean, "Referer": "https://example.org/"}
             with urllib.request.urlopen(urllib.request.Request(base + path, headers=referred), timeout=3) as response:
                 assert response.read() == b"ok"
@@ -214,7 +227,7 @@ http {{
         except urllib.error.HTTPError as error:
             assert error.code == 403
             page = error.read().decode()
-            assert "Проверяем браузер" in page
+            assert "Checking your browser" in page
         ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
         payload = json.dumps({"ticket": ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1366, "screen_height": 1366}}).encode()
         check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
@@ -234,7 +247,7 @@ http {{
             raise AssertionError('automatic check did not escalate')
         except urllib.error.HTTPError as error:
             assert error.code == 403
-            assert 'Проверим, что вы человек' in error.read().decode()
+            assert 'Verify you’re human' in error.read().decode()
         # A separate benign browser check should continue without a CAPTCHA.
         request = urllib.request.Request(base + '/mod/1?version=3', headers=clean)
         try:

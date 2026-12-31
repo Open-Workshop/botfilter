@@ -21,7 +21,7 @@ async function check(engine, executablePath) {
       [storage, '/mod/2', null],
     ]) {
       if (engine === firefox && !endpoint) continue;
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'ru-RU' });
       const page = await context.newPage();
       const requests = [];
       page.on('request', request => requests.push(new URL(request.url()).pathname));
@@ -43,7 +43,7 @@ async function check(engine, executablePath) {
           screen_height: screen.height,
         })));
         assert.equal((await rejected.json()).error, 'denied');
-        await page.getByText('Доступ ограничен.', { exact: true }).waitFor({ timeout: 3000 });
+        await page.getByText('Доступ ограничен', { exact: true }).waitFor({ timeout: 3000 });
       } else {
         assert.equal(requests.filter(path => path.startsWith('/__botfilter/')).length, 0);
       }

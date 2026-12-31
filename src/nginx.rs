@@ -409,11 +409,20 @@ fn record_funnel(worker: &Worker, event: &'static str, flow: &FlowContext, detai
     ));
 }
 
-fn render_challenge(runtime: &Runtime, flow: Option<&FlowContext>) -> anyhow::Result<String> {
+fn render_challenge(
+    request: &http::Request,
+    runtime: &Runtime,
+    flow: Option<&FlowContext>,
+) -> anyhow::Result<String> {
     let encoded = flow
         .and_then(|flow| runtime.verifier().seal_flow(flow).ok())
         .unwrap_or_default();
-    crate::challenge_page::render(&runtime.challenge_html, &encoded)
+    crate::challenge_page::render(
+        runtime
+            .challenge_html
+            .select(header(request, "accept-language")),
+        &encoded,
+    )
 }
 
 fn browser_page(
@@ -427,7 +436,12 @@ fn browser_page(
     let Ok(ticket) = runtime.verifier().seal_browser_check(flow, host) else {
         return HTTPStatus::SERVICE_UNAVAILABLE.into();
     };
-    let html = browser_check::render(&runtime.browser_check_html, &ticket);
+    let html = browser_check::render(
+        runtime
+            .browser_check_html
+            .select(header(request, "accept-language")),
+        &ticket,
+    );
     record_funnel(worker, "botfilter.browser_check_offered", flow, None);
     respond(request, status, "text/html; charset=utf-8", html.as_bytes())
 }
@@ -720,7 +734,7 @@ fn handle(request: &mut http::Request) -> Status {
                     }
                     record_funnel(worker, "botfilter.challenge_offered", flow, None);
                 }
-                let Ok(html) = render_challenge(runtime, grant.flow.as_ref()) else {
+                let Ok(html) = render_challenge(request, runtime, grant.flow.as_ref()) else {
                     if let Some(flow) = &grant.flow {
                         record_funnel(
                             worker,
@@ -856,10 +870,11 @@ fn handle(request: &mut http::Request) -> Status {
                 background::enforce(worker, &check, decision, now);
             }
         }
-        if let Ok(decision) = &mut decision {
-            if decision.action == Action::Check && method != "GET" {
-                decision.action = Action::Challenge;
-            }
+        if let Ok(decision) = &mut decision
+            && decision.action == Action::Check
+            && method != "GET"
+        {
+            decision.action = Action::Challenge;
         }
         if let Some(observation) = &worker.observation {
             observation.record(Observation::new(
@@ -926,10 +941,10 @@ fn handle(request: &mut http::Request) -> Status {
                             && (method == "GET" || method == "HEAD") =>
                     {
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                        if decision.action == Action::Challenge {
-                            if let Some(flow) = &flow {
-                                record_funnel(worker, "botfilter.challenge_offered", flow, None);
-                            }
+                        if decision.action == Action::Challenge
+                            && let Some(flow) = &flow
+                        {
+                            record_funnel(worker, "botfilter.challenge_offered", flow, None);
                         }
                         let Ok(location) =
                             runtime.redirect_location(original_uri, &user_agent, now, flow.clone())
@@ -948,10 +963,10 @@ fn handle(request: &mut http::Request) -> Status {
                         // request. Give an integrating client a validation URL and let it
                         // explicitly repeat the original request once the session exists.
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                        if decision.action == Action::Challenge {
-                            if let Some(flow) = &flow {
-                                record_funnel(worker, "botfilter.challenge_offered", flow, None);
-                            }
+                        if decision.action == Action::Challenge
+                            && let Some(flow) = &flow
+                        {
+                            record_funnel(worker, "botfilter.challenge_offered", flow, None);
                         }
                         let Ok(location) =
                             runtime.redirect_location(original_uri, &user_agent, now, flow)
@@ -979,7 +994,7 @@ fn handle(request: &mut http::Request) -> Status {
                         if let Some(flow) = &flow {
                             record_funnel(worker, "botfilter.challenge_offered", flow, None);
                         }
-                        let Ok(html) = render_challenge(runtime, flow.as_ref()) else {
+                        let Ok(html) = render_challenge(request, runtime, flow.as_ref()) else {
                             if let Some(flow) = &flow {
                                 record_funnel(
                                     worker,
@@ -1004,7 +1019,10 @@ fn handle(request: &mut http::Request) -> Status {
                         request,
                         HTTPStatus::FORBIDDEN,
                         "text/html; charset=utf-8",
-                        runtime.denied_html.as_bytes(),
+                        runtime
+                            .denied_html
+                            .select(header(request, "accept-language"))
+                            .as_bytes(),
                     ),
                 }
             }

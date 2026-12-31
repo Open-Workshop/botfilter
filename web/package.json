@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild challenge.js --bundle --format=iife --minify --outfile=../assets/challenge.js --legal-comments=linked && esbuild check-page.js --bundle --format=iife --outfile=browser-check.js"
+    "build": "esbuild challenge.js --bundle --format=iife --minify --outfile=../assets/challenge.js --legal-comments=linked && esbuild check-page.js --bundle --format=iife --minify --outfile=browser-check.js"
   },
   "dependencies": {
     "altcha-lib": "2.10.0",

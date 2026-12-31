@@ -35,7 +35,9 @@ pub fn render(html: &str, flow: &str) -> anyhow::Result<String> {
         .try_fill_bytes(&mut random)
         .context("generate CAPTCHA element names")?;
     let names: Vec<_> = random
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|bytes| format!("b{}", URL_SAFE_NO_PAD.encode(bytes)))
         .collect();
     let mut rendered = html

@@ -216,10 +216,10 @@ fn write_observations<W: Write>(
 ) {
     loop {
         let result = receiver.recv_timeout(interval);
-        if let Ok(ref event) = result {
-            if write_json_line(&mut writer, event).is_err() {
-                dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Ok(ref event) = result
+            && write_json_line(&mut writer, event).is_err()
+        {
+            dropped.fetch_add(1, Ordering::Relaxed);
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0
