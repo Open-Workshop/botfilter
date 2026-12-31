@@ -458,6 +458,124 @@ fn trusted_device(request: &mut http::Request) -> bool {
         && unsafe { *value.data == b'1' }
 }
 
+fn denied(request: &mut http::Request) -> Status {
+    respond(
+        request,
+        HTTPStatus::FORBIDDEN,
+        "application/json",
+        br#"{"error":"denied"}"#,
+    )
+}
+
+fn consume_once(worker: &Worker, key: &str, now: u64) -> replay::Result {
+    unsafe {
+        replay::consume(
+            worker.replay_zone,
+            key,
+            now,
+            worker.runtime.config().challenge_ttl_seconds,
+        )
+    }
+}
+
+fn issue_challenge(
+    request: &mut http::Request,
+    worker: &Worker,
+    user_agent: &str,
+    now: u64,
+) -> Status {
+    let runtime = &worker.runtime;
+    let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
+        .to_str()
+        .unwrap_or("");
+    let (return_to, flow) = match redirect_query(query) {
+        Ok(Some(token)) => match runtime.resolve_redirect(&token, user_agent, now) {
+            Ok(grant) => (Some(grant.destination), grant.flow),
+            Err(_) => return HTTPStatus::FORBIDDEN.into(),
+        },
+        Ok(None) => (
+            None,
+            header(request, "x-botfilter-flow")
+                .and_then(|token| runtime.verifier().open_flow(token, user_agent, now).ok()),
+        ),
+        Err(_) => return HTTPStatus::BAD_REQUEST.into(),
+    };
+    let Some(flow) = flow else {
+        return denied(request);
+    };
+    if flow.browser_check.is_some()
+        && !browser_result(request, runtime, user_agent, now)
+            .is_some_and(|result| result.id == flow.id)
+    {
+        return denied(request);
+    }
+    let signals = header(request, "x-botfilter-signals")
+        .and_then(|value| serde_json::from_str::<BrowserSignals>(value).ok());
+    let Some(signals) = signals else {
+        return denied(request);
+    };
+    let Ok(decision) =
+        runtime.evaluate_browser_signals(user_agent, signals.webdriver, signals.languages)
+    else {
+        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+    };
+    let issue_key = format!("issue:{}", flow.id);
+    if decision.action != Action::Allow {
+        consume_once(worker, &issue_key, now);
+        record_funnel(
+            worker,
+            "botfilter.challenge_denied",
+            &flow,
+            Some(&decision.reason),
+        );
+        return denied(request);
+    }
+    match unsafe { replay::available(worker.replay_zone, &issue_key, now) } {
+        replay::Result::Accepted => {}
+        replay::Result::Reused => return denied(request),
+        replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
+    }
+    match runtime.challenge(user_agent, now, return_to, Some(flow.clone())) {
+        Ok(Some(challenge)) => {
+            // Only commit issuance after the pool produced a task. A 503 is retryable.
+            match consume_once(worker, &issue_key, now) {
+                replay::Result::Accepted => {}
+                replay::Result::Reused => return denied(request),
+                replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
+            }
+            let Ok(json) = serde_json::to_vec(&challenge) else {
+                return HTTPStatus::INTERNAL_SERVER_ERROR.into();
+            };
+            record_funnel(worker, "botfilter.challenge_issued", &flow, None);
+            respond(request, HTTPStatus::OK, "application/json", &json)
+        }
+        Ok(None) => {
+            record_funnel(
+                worker,
+                "botfilter.challenge_unavailable",
+                &flow,
+                Some("captcha_pool_empty"),
+            );
+            let retry = serde_json::json!({"retry_attempts": runtime.config().captcha_retry_attempts, "retry_ms": runtime.config().captcha_retry_ms});
+            respond(
+                request,
+                HTTPStatus::SERVICE_UNAVAILABLE,
+                "application/json",
+                retry.to_string().as_bytes(),
+            )
+        }
+        Err(_) => {
+            record_funnel(
+                worker,
+                "botfilter.challenge_unavailable",
+                &flow,
+                Some("challenge_error"),
+            );
+            HTTPStatus::SERVICE_UNAVAILABLE.into()
+        }
+    }
+}
+
 fn handle(request: &mut http::Request) -> Status {
     let started = Instant::now();
     let path = match request.path().to_str() {
@@ -505,9 +623,18 @@ fn handle(request: &mut http::Request) -> Status {
         if runtime.config().node_mode == NodeMode::Validator && !route.is_empty() {
             return HTTPStatus::NOT_FOUND.into();
         }
+        let client_hint = header(request, "sec-ch-ua");
+        if !route.is_empty() && crate::fingerprint::is_headless(&user_agent, client_hint) {
+            return denied(request);
+        }
         match route {
             "/browser-check.js" if method == "GET" => {
-                return respond(request, HTTPStatus::OK, "application/javascript", &runtime.browser_check_script);
+                return respond(
+                    request,
+                    HTTPStatus::OK,
+                    "application/javascript",
+                    &runtime.browser_check_script,
+                );
             }
             "/browser-check" if method == "POST" => {
                 return begin_browser_check(request, runtime.config().max_verify_body_bytes);
@@ -527,23 +654,47 @@ fn handle(request: &mut http::Request) -> Status {
                 let Ok(Some(token)) = redirect_query(query) else {
                     return HTTPStatus::BAD_REQUEST.into();
                 };
-                let Ok(grant) = runtime.resolve_redirect(&token, &user_agent, now) else { return HTTPStatus::FORBIDDEN.into() };
-                if grant.flow.as_ref().is_some_and(|flow| flow.browser_check.is_some()) {
-                    if cookie.as_deref().is_some_and(|session| runtime.verifier().valid_session(session, &user_agent, now)) {
-                        if request.add_header_out("Location", &grant.destination).is_none() { return Status::NGX_ERROR; }
+                let Ok(grant) = runtime.resolve_redirect(&token, &user_agent, now) else {
+                    return HTTPStatus::FORBIDDEN.into();
+                };
+                if grant
+                    .flow
+                    .as_ref()
+                    .is_some_and(|flow| flow.browser_check.is_some())
+                {
+                    if cookie.as_deref().is_some_and(|session| {
+                        runtime.verifier().valid_session(session, &user_agent, now)
+                    }) {
+                        if request
+                            .add_header_out("Location", &grant.destination)
+                            .is_none()
+                        {
+                            return Status::NGX_ERROR;
+                        }
                         return respond(request, HTTPStatus(302), "text/plain", b"Redirecting");
                     }
                     let flow = grant.flow.as_ref().unwrap();
-                    if !browser_result(request, runtime, &user_agent, now).is_some_and(|result| result.id == flow.id) {
+                    if !browser_result(request, runtime, &user_agent, now)
+                        .is_some_and(|result| result.id == flow.id)
+                    {
                         return browser_page(request, worker, host, flow, HTTPStatus::OK);
                     }
                     record_funnel(worker, "botfilter.challenge_offered", flow, None);
                 }
                 let Ok(html) = render_challenge(runtime, grant.flow.as_ref()) else {
-                    if let Some(flow) = &grant.flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
+                    if let Some(flow) = &grant.flow {
+                        record_funnel(
+                            worker,
+                            "botfilter.challenge_unavailable",
+                            flow,
+                            Some("page_randomness"),
+                        );
+                    }
                     return HTTPStatus::SERVICE_UNAVAILABLE.into();
                 };
-                if let Some(flow) = &grant.flow { record_funnel(worker, "botfilter.challenge_page_response", flow, None); }
+                if let Some(flow) = &grant.flow {
+                    record_funnel(worker, "botfilter.challenge_page_response", flow, None);
+                }
                 return respond(
                     request,
                     HTTPStatus::OK,
@@ -552,41 +703,20 @@ fn handle(request: &mut http::Request) -> Status {
                 );
             }
             "/shown" if method == "GET" => {
-                if let Some(flow) = header(request, "x-botfilter-flow").and_then(|token| runtime.verifier().open_flow(token, &user_agent, now).ok()) {
-                    record_funnel(worker, "botfilter.challenge_viewed", &flow, None);
-                }
+                let Some(flow) = header(request, "x-botfilter-ticket").and_then(|token| {
+                    runtime
+                        .verifier()
+                        .ticket_flow(token, &user_agent, now)
+                        .ok()
+                        .flatten()
+                }) else {
+                    return denied(request);
+                };
+                record_funnel(worker, "botfilter.challenge_viewed", &flow, None);
                 return HTTPStatus(204).into();
             }
             "/challenge" if method == "GET" => {
-                let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
-                    .to_str()
-                    .unwrap_or("");
-                let (return_to, flow) = match redirect_query(query) {
-                    Ok(Some(token)) => match runtime.resolve_redirect(&token, &user_agent, now) {
-                        Ok(grant) => (Some(grant.destination), grant.flow),
-                        Err(_) => return HTTPStatus::FORBIDDEN.into(),
-                    },
-                    Ok(None) => (None, header(request, "x-botfilter-flow").and_then(|token| runtime.verifier().open_flow(token, &user_agent, now).ok()).or_else(|| runtime.verifier().new_flow("direct", host, &method, &user_agent, now).ok())),
-                    Err(_) => return HTTPStatus::BAD_REQUEST.into(),
-                };
-                return match runtime.challenge(&user_agent, now, return_to, flow.clone()) {
-                    Ok(Some(challenge)) => match serde_json::to_vec(&challenge) {
-                        Ok(json) => {
-                            if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_issued", flow, None); }
-                            respond(request, HTTPStatus::OK, "application/json", &json)
-                        },
-                        Err(_) => HTTPStatus::INTERNAL_SERVER_ERROR.into(),
-                    },
-                    Ok(None) => {
-                        if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("captcha_pool_empty")); }
-                        let retry = serde_json::json!({"retry_attempts": runtime.config().captcha_retry_attempts, "retry_ms": runtime.config().captcha_retry_ms});
-                        respond(request, HTTPStatus::SERVICE_UNAVAILABLE, "application/json", retry.to_string().as_bytes())
-                    },
-                    Err(_) => {
-                        if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("challenge_error")); }
-                        HTTPStatus::SERVICE_UNAVAILABLE.into()
-                    },
-                };
+                return issue_challenge(request, worker, &user_agent, now);
             }
             "/verify" if method == "POST" => {
                 return begin_verification(request, runtime.config().max_verify_body_bytes);
@@ -601,7 +731,7 @@ fn handle(request: &mut http::Request) -> Status {
             method: &method,
             user_agent: &user_agent,
             http_version: "",
-            client_hint: None,
+            client_hint,
             accept: None,
             fetch_mode: None,
             fetch_site: None,
@@ -618,11 +748,28 @@ fn handle(request: &mut http::Request) -> Status {
             return Status::NGX_ERROR;
         }
         let mut decision = if trusted {
-            Ok(Decision { action: Action::Allow, reason: "trusted_device".into(), policy_evaluated: false })
+            Ok(Decision {
+                action: Action::Allow,
+                reason: "trusted_device".into(),
+                policy_evaluated: false,
+            })
         } else if let Some(name) = runtime.config().service_exception(ip, host, &method, &path) {
-            Ok(Decision { action: Action::Allow, reason: format!("service_{name}"), policy_evaluated: false })
-        } else if runtime.config().cors_preflight_allowed(host, &method, header(request, "origin"), header(request, "access-control-request-method")) {
-            Ok(Decision { action: Action::Allow, reason: "cors_preflight".into(), policy_evaluated: false })
+            Ok(Decision {
+                action: Action::Allow,
+                reason: format!("service_{name}"),
+                policy_evaluated: false,
+            })
+        } else if runtime.config().cors_preflight_allowed(
+            host,
+            &method,
+            header(request, "origin"),
+            header(request, "access-control-request-method"),
+        ) {
+            Ok(Decision {
+                action: Action::Allow,
+                reason: "cors_preflight".into(),
+                policy_evaluated: false,
+            })
         } else if let Some(decision) = runtime.precheck(&initial, crawler.status) {
             Ok(decision)
         } else {
@@ -639,7 +786,6 @@ fn handle(request: &mut http::Request) -> Status {
                 .unwrap_or("");
             let incoming = Incoming {
                 http_version: protocol,
-                client_hint: header(request, "sec-ch-ua"),
                 accept: header(request, "accept"),
                 fetch_mode: header(request, "sec-fetch-mode"),
                 fetch_site: header(request, "sec-fetch-site"),
@@ -653,7 +799,9 @@ fn handle(request: &mut http::Request) -> Status {
         if runtime.config().enforcement_mode == EnforcementMode::Enforce {
             if let Ok(decision) = &mut decision {
                 if decision.policy_evaluated && decision.action != Action::Deny {
-                    if let Some(result) = browser_result(request, runtime, &user_agent, now).filter(|flow| flow.origin_host == host) {
+                    if let Some(result) = browser_result(request, runtime, &user_agent, now)
+                        .filter(|flow| flow.origin_host == host)
+                    {
                         check_flow = Some(result);
                         decision.action = Action::Challenge;
                         decision.reason = "browser_check_escalated".into();
@@ -666,7 +814,8 @@ fn handle(request: &mut http::Request) -> Status {
                 decision.action = Action::Challenge;
             }
         }
-        if let Some(observation) = &worker.observation { observation.record(Observation::new(
+        if let Some(observation) = &worker.observation {
+            observation.record(Observation::new(
                 ObservationContext {
                     node_mode: runtime.config().node_mode,
                     enforcement_mode: runtime.config().enforcement_mode,
@@ -680,91 +829,162 @@ fn handle(request: &mut http::Request) -> Status {
                 },
                 decision.as_ref().ok(),
                 runtime.config().telemetry_max_field_bytes,
-            )); }
+            ));
+        }
         if runtime.config().enforcement_mode == EnforcementMode::Observe {
             return Status::NGX_DECLINED;
         }
         match decision {
             Ok(decision) => {
                 if decision.action == Action::Check {
-                    let Ok(context) = runtime.browser_check_context(ip, initial.direct) else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
-                    let Ok(mut flow) = runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now) else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
+                    let Ok(context) = runtime.browser_check_context(ip, initial.direct) else {
+                        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                    };
+                    let Ok(mut flow) = runtime.verifier().new_flow(
+                        &decision.reason,
+                        host,
+                        &method,
+                        &user_agent,
+                        now,
+                    ) else {
+                        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                    };
                     flow.browser_check = Some(context);
                     check_flow = Some(flow);
                 }
-              match decision.action {
-                Action::Allow => {
-                    if decision.policy_evaluated && runtime.config().node_mode != NodeMode::Validator {
-                        let Ok(session) = runtime.session_for_allowed_request(&user_agent, now)
+                match decision.action {
+                    Action::Allow => {
+                        if decision.policy_evaluated
+                            && runtime.config().node_mode != NodeMode::Validator
+                        {
+                            let Ok(session) = runtime.session_for_allowed_request(&user_agent, now)
+                            else {
+                                return Status::NGX_ERROR;
+                            };
+                            if !set_session_cookie(
+                                request,
+                                &runtime.config().cookie_name,
+                                &runtime.config().cookie_domain,
+                                &session,
+                            ) {
+                                return Status::NGX_ERROR;
+                            }
+                        }
+                        Status::NGX_DECLINED
+                    }
+                    Action::Check | Action::Challenge
+                        if runtime.config().node_mode == NodeMode::Validator
+                            && (method == "GET" || method == "HEAD") =>
+                    {
+                        let original_uri = request.unparsed_uri().to_str().unwrap_or("");
+                        let flow = check_flow.or_else(|| {
+                            if method == "HEAD" {
+                                None
+                            } else {
+                                runtime
+                                    .verifier()
+                                    .new_flow(&decision.reason, host, &method, &user_agent, now)
+                                    .ok()
+                            }
+                        });
+                        if decision.action == Action::Challenge {
+                            if let Some(flow) = &flow {
+                                record_funnel(worker, "botfilter.challenge_offered", flow, None);
+                            }
+                        }
+                        let Ok(location) =
+                            runtime.redirect_location(original_uri, &user_agent, now, flow.clone())
                         else {
-                            return Status::NGX_ERROR;
+                            return HTTPStatus::BAD_REQUEST.into();
                         };
-                        if !set_session_cookie(
-                            request,
-                            &runtime.config().cookie_name,
-                            &runtime.config().cookie_domain,
-                            &session,
-                        ) {
+                        if request.add_header_out("Location", &location).is_none() {
                             return Status::NGX_ERROR;
                         }
+                        respond(request, HTTPStatus(302), "text/plain", b"Redirecting")
                     }
-                    Status::NGX_DECLINED
-                }
-                Action::Check | Action::Challenge
-                    if runtime.config().node_mode == NodeMode::Validator
-                        && (method == "GET" || method == "HEAD") =>
-                {
-                    let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                    let flow = check_flow.or_else(|| if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() });
-                    if decision.action == Action::Challenge { if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); } }
-                    let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now, flow.clone())
-                    else {
-                        return HTTPStatus::BAD_REQUEST.into();
-                    };
-                    if request.add_header_out("Location", &location).is_none() {
-                        return Status::NGX_ERROR;
+                    Action::Check | Action::Challenge
+                        if runtime.config().node_mode == NodeMode::Validator =>
+                    {
+                        // A redirect cannot safely replay an upload or another state-changing
+                        // request. Give an integrating client a validation URL and let it
+                        // explicitly repeat the original request once the session exists.
+                        let original_uri = request.unparsed_uri().to_str().unwrap_or("");
+                        let flow = check_flow.or_else(|| {
+                            runtime
+                                .verifier()
+                                .new_flow(&decision.reason, host, &method, &user_agent, now)
+                                .ok()
+                        });
+                        if decision.action == Action::Challenge {
+                            if let Some(flow) = &flow {
+                                record_funnel(worker, "botfilter.challenge_offered", flow, None);
+                            }
+                        }
+                        let Ok(location) =
+                            runtime.redirect_location(original_uri, &user_agent, now, flow)
+                        else {
+                            return HTTPStatus::BAD_REQUEST.into();
+                        };
+                        let body = serde_json::json!({
+                            "error": "validation_required",
+                            "challenge_url": location,
+                        });
+                        respond(
+                            request,
+                            HTTPStatus(428),
+                            "application/json",
+                            body.to_string().as_bytes(),
+                        )
                     }
-                    respond(request, HTTPStatus(302), "text/plain", b"Redirecting")
+                    Action::Check => {
+                        let Some(flow) = check_flow else {
+                            return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                        };
+                        browser_page(request, worker, host, &flow, HTTPStatus::FORBIDDEN)
+                    }
+                    Action::Challenge => {
+                        let flow = check_flow.or_else(|| {
+                            if method == "HEAD" {
+                                None
+                            } else {
+                                runtime
+                                    .verifier()
+                                    .new_flow(&decision.reason, host, &method, &user_agent, now)
+                                    .ok()
+                            }
+                        });
+                        if let Some(flow) = &flow {
+                            record_funnel(worker, "botfilter.challenge_offered", flow, None);
+                        }
+                        let Ok(html) = render_challenge(runtime, flow.as_ref()) else {
+                            if let Some(flow) = &flow {
+                                record_funnel(
+                                    worker,
+                                    "botfilter.challenge_unavailable",
+                                    flow,
+                                    Some("page_randomness"),
+                                );
+                            }
+                            return HTTPStatus::SERVICE_UNAVAILABLE.into();
+                        };
+                        if let Some(flow) = &flow {
+                            record_funnel(worker, "botfilter.challenge_page_response", flow, None);
+                        }
+                        respond(
+                            request,
+                            HTTPStatus::FORBIDDEN,
+                            "text/html; charset=utf-8",
+                            html.as_bytes(),
+                        )
+                    }
+                    Action::Deny => respond(
+                        request,
+                        HTTPStatus::FORBIDDEN,
+                        "text/html; charset=utf-8",
+                        runtime.denied_html.as_bytes(),
+                    ),
                 }
-                Action::Check | Action::Challenge if runtime.config().node_mode == NodeMode::Validator => {
-                    // A redirect cannot safely replay an upload or another state-changing
-                    // request. Give an integrating client a validation URL and let it
-                    // explicitly repeat the original request once the session exists.
-                    let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                    let flow = check_flow.or_else(|| runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok());
-                    if decision.action == Action::Challenge { if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); } }
-                    let Ok(location) = runtime.redirect_location(original_uri, &user_agent, now, flow)
-                    else {
-                        return HTTPStatus::BAD_REQUEST.into();
-                    };
-                    let body = serde_json::json!({
-                        "error": "validation_required",
-                        "challenge_url": location,
-                    });
-                    respond(request, HTTPStatus(428), "application/json", body.to_string().as_bytes())
-                }
-                Action::Check => {
-                    let Some(flow) = check_flow else { return HTTPStatus::SERVICE_UNAVAILABLE.into(); };
-                    browser_page(request, worker, host, &flow, HTTPStatus::FORBIDDEN)
-                }
-                Action::Challenge => {
-                    let flow = check_flow.or_else(|| if method == "HEAD" { None } else { runtime.verifier().new_flow(&decision.reason, host, &method, &user_agent, now).ok() });
-                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_offered", flow, None); }
-                    let Ok(html) = render_challenge(runtime, flow.as_ref()) else {
-                        if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_unavailable", flow, Some("page_randomness")); }
-                        return HTTPStatus::SERVICE_UNAVAILABLE.into();
-                    };
-                    if let Some(flow) = &flow { record_funnel(worker, "botfilter.challenge_page_response", flow, None); }
-                    respond(request, HTTPStatus::FORBIDDEN, "text/html; charset=utf-8", html.as_bytes())
-                },
-                Action::Deny => respond(
-                    request,
-                    HTTPStatus::FORBIDDEN,
-                    "text/html; charset=utf-8",
-                    runtime.denied_html.as_bytes(),
-                ),
-              }
-            },
+            }
             Err(error) => {
                 eprintln!("botfilter policy error: {error:#}");
                 HTTPStatus::INTERNAL_SERVER_ERROR.into()
@@ -782,6 +1002,7 @@ struct VerifyBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BrowserSignals {
     webdriver: bool,
     languages: u32,
@@ -871,6 +1092,20 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
             else {
                 return HTTPStatus::SERVICE_UNAVAILABLE.into();
             };
+            match consume_once(worker, &format!("browser-check:{}", flow.id), now) {
+                replay::Result::Accepted => {}
+                replay::Result::Reused => return denied(request),
+                replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
+            }
+            if !matches!(decision.action, Action::Allow | Action::Challenge) {
+                record_funnel(
+                    worker,
+                    "botfilter.browser_check_denied",
+                    &flow,
+                    Some(&decision.reason),
+                );
+                return denied(request);
+            }
             let allowed = decision.action == Action::Allow;
             let result = if allowed {
                 runtime.session_for_allowed_request(&ua, now)
@@ -882,18 +1117,6 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
             let Ok(cookie) = result else {
                 return HTTPStatus::SERVICE_UNAVAILABLE.into();
             };
-            match unsafe {
-                replay::consume(
-                    worker.replay_zone,
-                    &format!("browser-check:{}", flow.id),
-                    now,
-                    runtime.config().challenge_ttl_seconds,
-                )
-            } {
-                replay::Result::Accepted => {}
-                replay::Result::Reused => return HTTPStatus::FORBIDDEN.into(),
-                replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
-            }
             let saved = if allowed {
                 set_session_cookie(
                     request,
@@ -991,6 +1214,39 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
         let Ok(body) = serde_json::from_slice::<VerifyBody>(&bytes) else {
             return false;
         };
+        // Reject new automation evidence before spending a CAPTCHA verification worker.
+        let Some(signals) = &body.browser_signals else {
+            denied(request);
+            return true;
+        };
+        let Ok(decision) = worker.runtime.evaluate_browser_signals(
+            &user_agent,
+            signals.webdriver,
+            signals.languages,
+        ) else {
+            return false;
+        };
+        if decision.action != Action::Allow {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs());
+            if let Ok(Some(flow)) =
+                worker
+                    .runtime
+                    .verifier()
+                    .ticket_flow(&body.ticket, &user_agent, now)
+            {
+                consume_once(worker, &body.ticket, now);
+                record_funnel(
+                    worker,
+                    "botfilter.challenge_denied",
+                    &flow,
+                    Some(&decision.reason),
+                );
+            }
+            denied(request);
+            return true;
+        }
         if body.points.is_empty() || body.points.len() > 16 {
             return false;
         }
@@ -1073,31 +1329,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
         }
     }
     let request = unsafe { http::Request::from_ngx_http_request(raw) };
-    let browser_ok = job.result.is_some()
-        && job.body.browser_signals.as_ref().is_some_and(|signals| {
-            WORKER.with(|worker| {
-                worker.borrow().as_ref().is_some_and(|worker| {
-                    match worker.runtime.evaluate_browser_signals(
-                        &job.user_agent,
-                        signals.webdriver,
-                        signals.languages,
-                    ) {
-                        Ok(decision) => {
-                            eprintln!(
-                                "botfilter browser signals: webdriver={} languages={} decision={} ",
-                                signals.webdriver, signals.languages, decision.reason
-                            );
-                            decision.action == Action::Allow
-                        }
-                        Err(error) => {
-                            eprintln!("botfilter browser policy error: {error:#}");
-                            false
-                        }
-                    }
-                })
-            })
-        });
-    if let Some(session) = job.result.as_ref().filter(|_| browser_ok) {
+    if let Some(session) = job.result.as_ref() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
@@ -1105,13 +1337,8 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
             worker
                 .borrow()
                 .as_ref()
-                .map_or(replay::Result::Full, |worker| unsafe {
-                    replay::consume(
-                        worker.replay_zone,
-                        &job.body.ticket,
-                        now,
-                        worker.runtime.config().challenge_ttl_seconds,
-                    )
+                .map_or(replay::Result::Full, |worker| {
+                    consume_once(worker, &job.body.ticket, now)
                 })
         });
         match result {
@@ -1198,11 +1425,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
                         worker,
                         "botfilter.challenge_failed",
                         flow,
-                        Some(if job.result.is_some() {
-                            "browser_signals"
-                        } else {
-                            "verification_rejected"
-                        }),
+                        Some("verification_rejected"),
                     );
                 }
             });

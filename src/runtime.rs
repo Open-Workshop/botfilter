@@ -233,6 +233,15 @@ impl Runtime {
                 policy_evaluated: false,
             });
         }
+        if !matches!(crawler, CrawlerStatus::Verified | CrawlerStatus::Pending)
+            && fingerprint::is_headless(incoming.user_agent, incoming.client_hint)
+        {
+            return Some(Decision {
+                action: Action::Deny,
+                reason: "headless_browser".into(),
+                policy_evaluated: false,
+            });
+        }
         let has_valid_session = incoming.session.is_some_and(|session| {
             self.session_is_valid(session, incoming.user_agent, incoming.now)
         });
@@ -307,6 +316,8 @@ impl Runtime {
             country: geo.country,
             asn: geo.asn,
             direct: incoming.direct,
+            website: self.config.node_mode != NodeMode::Validator
+                && !self.config.is_api_host(incoming.host),
             crawler: CrawlerStatus::NotClaimed,
             has_valid_session: false,
         };

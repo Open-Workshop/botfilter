@@ -48,6 +48,7 @@ fn main() {
         country: None,
         asn: None,
         direct: false,
+        website: true,
         crawler: CrawlerStatus::NotClaimed,
         has_valid_session: false,
     };

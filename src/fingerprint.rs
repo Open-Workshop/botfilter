@@ -58,6 +58,12 @@ fn contains_ascii(value: &str, needle: &[u8]) -> bool {
         .any(|part| part.eq_ignore_ascii_case(needle))
 }
 
+/// Explicit browser brands only. Ordinary Chromium and screen sizes do not qualify.
+pub fn is_headless(user_agent: &str, client_hint: Option<&str>) -> bool {
+    contains_ascii(user_agent, b"headlesschrome")
+        || client_hint.is_some_and(|hint| contains_ascii(hint, b"headlesschrome"))
+}
+
 /// Compares the claimed browser with an explicitly supplied browser-brand hint.
 /// This is only evidence about HTTP headers, not a TLS or HTTP/2 fingerprint.
 pub fn assess(user_agent: &str, sec_ch_ua: Option<&str>) -> Fingerprint {

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "secret").write_bytes(os.urandom(32))
     policy = (root / "examples/policy.lua").read_text()
     policy = policy.replace('return function(request)', '''return function(request)
-    if request.stage == "request" and request.path == "/mod/2" then request.country = "CN" end''', 1)
+    if request.stage == "request" or request.stage == "browser_check" then request.country = "SG" end''', 1)
     (temp / "policy.lua").write_text(policy)
     browser_source = temp / 'browser-check.js'
     browser_source.write_text((root / 'web/browser-check.js').read_text())
@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "mod").mkdir()
     (temp / "mod/1").write_text("ok")
     (temp / "mod/2").write_text("ok")
+    (temp / "index.html").write_text("ok")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -99,7 +100,27 @@ http {{
         with urllib.request.urlopen(base + '/__botfilter/browser-check.js', timeout=2) as response:
             assert response.read() == prepared_script
         browser_source.write_text((root / 'web/browser-check.js').read_text())
-        request = urllib.request.Request(base + "/mod/2", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
+        def forbidden(req):
+            try:
+                urllib.request.urlopen(req, timeout=3)
+                raise AssertionError("expected refusal")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403 and not error.headers.get('Set-Cookie'), error.code
+                return error.read().decode()
+
+        clean = {"User-Agent": "Chrome/140.0", "Accept-Language": "en", "Sec-Fetch-Mode": "navigate", "Accept": "text/html"}
+        for path, headers in [("/mod/2", clean), ("/", {**clean, "Referer": "https://example.org/"})]:
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=3) as response:
+                assert response.read() == b"ok"
+                warm = response.headers["Set-Cookie"].split(";", 1)[0]
+            with urllib.request.urlopen(urllib.request.Request(base + "/", headers={**clean, "Cookie": warm}), timeout=3) as response:
+                assert response.read() == b"ok"
+        for headers in [{**clean, "User-Agent": "Mozilla/5.0 HeadlessChrome/140.0"},
+                        {**clean, "Sec-CH-UA": '"HeadlessChrome";v="140"', "Cookie": warm}]:
+            for path in ["/", "/mod/1", "/__botfilter/challenge"]:
+                page = forbidden(urllib.request.Request(base + path, headers=headers))
+                assert "data-ticket" not in page and "data-flow" not in page and "image_data_url" not in page
+        request = urllib.request.Request(base + "/?test=1", headers={"User-Agent": "Firefox/140.0", "Sec-CH-UA": '"Chromium";v="140"'})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError("expected a challenge")
@@ -109,6 +130,12 @@ http {{
             assert "Проверяем браузер" in page
         ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
         payload = json.dumps({"ticket": ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
+        assert json.loads(forbidden(check)) == {"error": "denied"}
+        assert json.loads(forbidden(check)) == {"error": "denied"}
+        # A non-automated risk profile can still escalate to a CAPTCHA on a new flow.
+        ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', forbidden(request)).group(1)
+        payload = json.dumps({"ticket": ticket, "signals": {"webdriver": False, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
         check = urllib.request.Request(base + "/__botfilter/browser-check", data=payload, headers={"User-Agent": "Firefox/140.0", "Content-Type": "application/json"})
         with urllib.request.urlopen(check, timeout=2) as response:
             result_cookie = response.headers['Set-Cookie']
@@ -121,7 +148,7 @@ http {{
             assert error.code == 403
             assert 'Проверим, что вы человек' in error.read().decode()
         # A separate benign browser check should continue without a CAPTCHA.
-        request = urllib.request.Request(base + '/mod/2', headers={'User-Agent': 'Chrome/140.0'})
+        request = urllib.request.Request(base + '/', headers={'User-Agent': 'Chrome/140.0'})
         try:
             urllib.request.urlopen(request, timeout=2)
             raise AssertionError('expected automatic check')
@@ -152,16 +179,33 @@ http {{
         with urllib.request.urlopen(base + "/__botfilter/challenge.js", timeout=2) as response:
             assert len(response.read()) > 1000
         ua = "Firefox/140.0"
-        request = urllib.request.Request(base + "/__botfilter/challenge", headers={"User-Agent": ua})
-        for _ in range(100):
-            try:
-                with urllib.request.urlopen(request, timeout=2) as response:
-                    challenge = json.load(response)
-                    break
-            except urllib.error.HTTPError as error:
-                if error.code != 503: raise
-                time.sleep(0.05)
-        else: raise RuntimeError("CAPTCHA pool did not fill")
+        def new_flow():
+            page = forbidden(urllib.request.Request(base + "/mod/1", headers={"User-Agent": ua}))
+            return re.search(r'data-flow="([A-Za-z0-9_-]+)"', page).group(1)
+
+        def issue(flow, webdriver=False):
+            signals = json.dumps({"webdriver": webdriver, "languages": 2})
+            return urllib.request.Request(base + "/__botfilter/challenge", headers={
+                "User-Agent": ua, "X-Botfilter-Flow": flow, "X-Botfilter-Signals": signals})
+
+        def get_task():
+            request = issue(new_flow())
+            for _ in range(100):
+                try:
+                    with urllib.request.urlopen(request, timeout=2) as response:
+                        return json.load(response)
+                except urllib.error.HTTPError as error:
+                    if error.code != 503: raise
+                    time.sleep(0.05)
+            raise RuntimeError("CAPTCHA pool did not fill")
+
+        denied_flow = new_flow()
+        assert json.loads(forbidden(issue(denied_flow, True))) == {"error": "denied"}
+        assert json.loads(forbidden(issue(denied_flow))) == {"error": "denied"}
+        forbidden(issue(""))
+        forbidden(urllib.request.Request(base + "/__botfilter/challenge", headers={
+            "User-Agent": ua, "X-Botfilter-Flow": new_flow()}))
+        challenge = get_task()
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
         solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
         def verify(clicks, webdriver=False):
@@ -178,6 +222,14 @@ http {{
             raise AssertionError("Lua did not reject the configured automation signal")
         except urllib.error.HTTPError as error:
             assert error.code == 403
+        try:
+            verify(points)
+            raise AssertionError("denied ticket was reusable")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        challenge = get_task()
+        points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
+        solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
         def valid_attempt(_):
             try:
                 with verify(points) as response:

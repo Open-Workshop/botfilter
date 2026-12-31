@@ -71,14 +71,15 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         match = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', page)
         assert match and b'risk_test' not in page
         flow = match.group(1).decode()
-        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 204
+        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 403
         for _ in range(100):
-            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow})
+            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow, 'X-Botfilter-Signals': json.dumps({'webdriver': False, 'languages': 2})})
             if status == 200: break
             assert status == 503
             time.sleep(.05)
         assert status == 200
         challenge = json.loads(body)
+        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']})[0] == 204
         points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
         solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
         body = {'ticket': challenge['ticket'], 'points': [{'x': 65535, 'y': 65535}], 'solution': solution, 'browser_signals': {'webdriver': False, 'languages': 2}}

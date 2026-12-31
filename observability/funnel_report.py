@@ -39,7 +39,7 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
 
     def empty():
         return {'offered': 0, 'page_response': 0, 'viewed': 0, 'issued': 0,
-                'passed': 0, 'failed_flows': 0, 'unavailable_flows': 0,
+                'passed': 0, 'denied_flows': 0, 'failed_flows': 0, 'unavailable_flows': 0,
                 'expired_without_success': 0, 'awaiting_outcome': 0,
                 'inconsistent_flows': 0}
 
@@ -56,17 +56,19 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
         page = EVENT_PREFIX + 'page_response' in seen
         deadline_event = flow['last_issue'] or offer
         deadline_ms = deadline_event['timestamp_unix_ms'] + deadline_event['challenge_ttl_seconds'] * 1000
-        expired = not passed and as_of_ms >= deadline_ms + grace_ms
+        denied = EVENT_PREFIX + 'denied' in seen
+        expired = not passed and not denied and as_of_ms >= deadline_ms + grace_ms
         for item in (total, group):
             item['offered'] += 1
             item['page_response'] += int(page)
             item['viewed'] += int(viewed)
             item['issued'] += int(issued)
             item['passed'] += int(passed)
+            item['denied_flows'] += int(denied)
             item['failed_flows'] += int(EVENT_PREFIX + 'failed' in seen)
             item['unavailable_flows'] += int(EVENT_PREFIX + 'unavailable' in seen)
             item['expired_without_success'] += int(expired)
-            item['awaiting_outcome'] += int(not passed and not expired)
+            item['awaiting_outcome'] += int(not passed and not denied and not expired)
             item['inconsistent_flows'] += int((passed and not issued) or (viewed and not page))
     return {'totals': total,
             'groups': [{'reason': reason, 'origin_host': host, 'origin_method': method, **values}

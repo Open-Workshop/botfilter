@@ -1,19 +1,18 @@
 -- Unknown data is not evidence of automation. The numerical policy is an
 -- example and should be tuned against real traffic before enforcement.
+local check_countries = { CN = true, SG = true, US = true }
 local monitored_asns = { [64500] = true }
 local monitored_countries = { ["ZZ"] = true }
 
 return function(request)
+    if request.webdriver then return { action = "deny", reason = "webdriver" } end
     if request.stage == "browser_check" then
-        if request.webdriver then return { action = "challenge", reason = "webdriver" } end
-        if request.country == "CN" and request.direct and request.screen_width == 1600 and request.screen_height == 1600 then
+        if check_countries[request.country] and request.direct and request.screen_width == 1600 and request.screen_height == 1600 then
             return { action = "challenge", reason = "observed_bot_profile" }
         end
         return { action = "allow", reason = "browser_check_signals" }
     end
     if request.stage == "verification" then
-        -- webdriver and languages are client-reported hints, not proof.
-        if request.webdriver then return { action = "deny", reason = "webdriver" } end
         return { action = "allow", reason = "verification_signals" }
     end
     local score = 0
@@ -33,7 +32,8 @@ return function(request)
     end
     if request.asn and monitored_asns[request.asn] then add(1, "monitored_asn") end
     if request.country and monitored_countries[request.country] then add(1, "monitored_country") end
-    if request.method == "GET" and request.country == "CN" and request.direct then
+    if request.website and request.method == "GET" and request.path == "/"
+        and request.direct and check_countries[request.country] then
         return { action = "check", reason = "direct_network_profile" }
     end
     local reason = #reasons == 0 and "no_risk_signals" or table.concat(reasons, ",")

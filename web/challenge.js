@@ -19,15 +19,36 @@ let returnTo;
 function show(message) { status.textContent = message; }
 function update() { button.disabled = !ticket || !solution || choices.length === 0; }
 
-if (flow) {
-  // This confirms that the page script ran; it cannot prove that a person saw it.
-  fetch(new URL('shown', endpoint), { headers: { 'X-Botfilter-Flow': flow }, credentials: 'same-origin', cache: 'no-store', keepalive: true }).catch(() => {});
+function browserSignals() {
+  return { webdriver: navigator.webdriver === true, languages: navigator.languages?.length || 0 };
+}
+
+function denied() {
+  ticket = undefined;
+  document.title = 'Доступ ограничен';
+  document.querySelector('main').replaceChildren(status);
+  show('Доступ ограничен.');
+}
+
+async function reportVisibleTask() {
+  await Promise.all([image.decode(), prompt.decode()]);
+  document.querySelectorAll('main > section[hidden]').forEach(section => { section.hidden = false; });
+  function report() {
+    if (document.visibilityState !== 'visible') return;
+    document.removeEventListener('visibilitychange', report);
+    fetch(new URL('shown', endpoint), { headers: { 'X-Botfilter-Ticket': ticket }, credentials: 'same-origin', cache: 'no-store', keepalive: true }).catch(() => {});
+  }
+  document.addEventListener('visibilitychange', report);
+  report();
 }
 
 async function getChallenge(url) {
   let retries;
   for (;;) {
-    const response = await fetch(url, { headers: flow ? { 'X-Botfilter-Flow': flow } : {}, credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetch(url, { headers: {
+      'X-Botfilter-Flow': flow,
+      'X-Botfilter-Signals': JSON.stringify(browserSignals()),
+    }, credentials: 'same-origin', cache: 'no-store' });
     if (response.status !== 503) return response;
     const policy = await response.json();
     if (!Number.isInteger(policy.retry_attempts) || policy.retry_attempts < 0 || policy.retry_attempts > 10 ||
@@ -67,9 +88,9 @@ button.addEventListener('click', async () => {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket, points: choices, solution,
-        browser_signals: { webdriver: navigator.webdriver === true,
-          languages: navigator.languages?.length || 0 } }),
+        browser_signals: browserSignals() }),
     });
+    if (response.status === 403 && (await response.json()).error === 'denied') return denied();
     if (!response.ok) throw new Error('Проверка не прошла. Обновите страницу и попробуйте ещё раз.');
     if (returnTo) window.location.replace(returnTo);
     else window.location.reload();
@@ -84,6 +105,7 @@ async function prepare() {
       if (returnToken) challengeUrl.searchParams.set('return_token', returnToken);
     }
     const response = await getChallenge(challengeUrl);
+    if (response.status === 403) return denied();
     if (!response.ok) throw new Error('Не удалось получить задание. Обновите страницу.');
     const challenge = await response.json();
     ticket = challenge.ticket;
@@ -94,6 +116,7 @@ async function prepare() {
     }
     image.src = challenge.image_data_url;
     prompt.src = challenge.prompt_data_url;
+    await reportVisibleTask();
     show('Нажмите на символы в том порядке, в котором они показаны сверху.');
     solution = await solve(challenge.altcha);
     if (!solution) throw new Error('Не удалось завершить проверку. Обновите страницу.');

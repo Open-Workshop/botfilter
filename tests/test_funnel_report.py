@@ -16,6 +16,14 @@ def event(flow, kind, timestamp, ttl=10, reason='risk', host='site.test'):
 
 
 class FunnelReportTest(unittest.TestCase):
+    def test_denial_ends_flow_without_counting_a_view_or_timeout(self):
+        rows = [event('bot', 'offered', 1100), event('bot', 'denied', 1200)]
+        for now in [2000, 25000]:
+            totals = report.summarize(rows, 1000, 2000, now, 0)['totals']
+            self.assertEqual(totals['denied_flows'], 1)
+            for key in ['viewed', 'issued', 'awaiting_outcome', 'expired_without_success']:
+                self.assertEqual(totals[key], 0)
+
     def test_fetch_paginates_and_clears_scroll(self):
         calls = []
         responses = [
@@ -59,7 +67,7 @@ class FunnelReportTest(unittest.TestCase):
         self.assertEqual(result['flows_without_offer_in_cohort'], 1)
         self.assertEqual(result['totals'], {
             'offered': 4, 'page_response': 1, 'viewed': 1, 'issued': 2,
-            'passed': 1, 'failed_flows': 1, 'unavailable_flows': 1,
+            'passed': 1, 'denied_flows': 0, 'failed_flows': 1, 'unavailable_flows': 1,
             'expired_without_success': 1, 'awaiting_outcome': 2, 'inconsistent_flows': 0,
         })
         china = next(group for group in result['groups'] if group['reason'] == 'country_cn')

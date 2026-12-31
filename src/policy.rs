@@ -60,6 +60,7 @@ pub struct Request<'a> {
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
     pub direct: bool,
+    pub website: bool,
     pub crawler: CrawlerStatus,
     pub has_valid_session: bool,
 }
@@ -121,13 +122,13 @@ impl Policy {
         // cannot observe another request by retaining a previous input table.
         let factory: Function = lua.load(r#"
             return function(policy)
-              return function(ip, path, method, ua, version, names_text, truncated, headers, country, asn, browser, hint, direct)
+              return function(ip, path, method, ua, version, names_text, truncated, headers, country, asn, browser, hint, direct, website)
                 local names = {}
                 for name in string.gmatch(names_text, '[^,]+') do names[#names + 1] = string.lower(name) end
                 return policy({ stage='request', ip=ip, path=path, method=method,
                   user_agent=ua, http_version=version, header_names=names,
                   header_names_truncated=truncated, http_headers=headers, country=country,
-                  asn=asn, browser=browser, client_hint=hint, direct=direct })
+                  asn=asn, browser=browser, client_hint=hint, direct=direct, website=website })
               end
             end
         "#).set_name("botfilter request adapter").eval()?;
@@ -180,6 +181,7 @@ impl Policy {
                 HintMatch::Unknown => "unknown",
             },
             request.direct,
+            request.website,
         ))?;
         Self::parse_decision(result)
     }
@@ -305,6 +307,7 @@ mod tests {
             country: Some("RU"),
             asn: Some(64500),
             direct: false,
+            website: true,
             crawler,
             has_valid_session: false,
         }
@@ -398,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn example_policy_treats_chinese_ips_like_other_countries() {
+    fn example_uses_normal_scoring_on_mod_pages() {
         let script = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/policy.lua"),
         )
@@ -456,11 +459,30 @@ mod tests {
             "/mod/1",
             CrawlerStatus::NotClaimed,
         );
-        req.country = Some("CN");
-        req.direct = true;
         req.asn = None;
         req.header_names = &["accept-language", "sec-fetch-mode"];
-        assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+        for country in ["CN", "SG", "US"] {
+            req.country = Some(country);
+            req.direct = true;
+            req.path = "/mod/1";
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+            req.path = "/";
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Check);
+            req.has_valid_session = true;
+            assert_eq!(policy.decide(&req).unwrap().reason, "valid_session");
+            req.has_valid_session = false;
+            req.method = "POST";
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+            req.method = "GET";
+            req.website = false;
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+            req.website = true;
+            req.direct = false;
+            assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
+        }
+        req.direct = true;
+        req.country = None;
+        assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
         req.country = Some("RU");
         assert_eq!(policy.decide(&req).unwrap().action, Action::Allow);
         req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
@@ -498,7 +520,14 @@ mod tests {
                 .decide_browser_check(req.user_agent, &context, &signals)
                 .unwrap()
                 .action,
-            Action::Challenge
+            Action::Deny
+        );
+        assert_eq!(
+            policy
+                .decide_browser(req.user_agent, true, 2)
+                .unwrap()
+                .action,
+            Action::Deny
         );
     }
 

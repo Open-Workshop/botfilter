@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
     for sock in sockets: sock.close()
     issuer = f"https://issuer.bf.test:{ports[0]}"
     storage = f"https://storage.bf.test:{ports[1]}"
-    wsl_address = subprocess.check_output(["hostname", "-I"], text=True).split()[0] if os.environ.get("BOTFILTER_BROWSER_TEST") == "1" else None
+    browser_test = os.environ.get("BOTFILTER_BROWSER_TEST") == "1"
     processes = []
     logs = []
     try:
@@ -55,7 +55,9 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
             (work / "mod/2").write_text("ok")
             policy = (root / "examples/policy.lua").read_text()
             policy = policy.replace('return function(request)', '''return function(request)
-    if request.stage == "request" and request.path == "/mod/2" then request.country = "CN" end''', 1)
+    if request.stage == "request" and request.path == "/captcha-test" then return { action = "challenge", reason = "browser_test" } end
+    if request.stage == "request" and request.path == "/mod/2" then return { action = "check", reason = "redirect_test" } end
+    if request.stage == "browser_check" then request.country = "US" end''', 1)
             (work / "policy.lua").write_text(policy)
             source = (root / "examples/botfilter.toml").read_text()
             source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["issuer.bf.test", "storage.bf.test"]')
@@ -71,9 +73,10 @@ with tempfile.TemporaryDirectory(prefix="botfilter-cross-") as temp:
                 'allowed_return_origins = []': f'allowed_return_origins = ["{storage}"]' if mode == "issuer" else 'allowed_return_origins = []',
                 'cookie_domain = ""': 'cookie_domain = "bf.test"',
             }.items(): source = source.replace(old, new)
+            if browser_test:
+                source = source.replace('monitored_hosts = [', 'monitored_hosts = ["127.0.0.1", ')
             (work / "botfilter.toml").write_text(source)
             pool_directive = "thread_pool botfilter threads=2 max_queue=32;" if mode == "issuer" else ""
-            browser_listen = f"listen {wsl_address}:{ports[index]} ssl;" if wsl_address else ""
             config = f'''
 load_module "{module}";
 daemon off; master_process on; worker_processes 2;
@@ -81,7 +84,7 @@ error_log stderr notice; pid "{work}/nginx.pid";
 {pool_directive}
 events {{ worker_connections 128; }}
 http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
-  server {{ listen 127.0.0.1:{ports[index]} ssl; {browser_listen} ssl_certificate "{temp}/cert.pem"; ssl_certificate_key "{temp}/key.pem"; root "{work}"; }}
+  server {{ listen 127.0.0.1:{ports[index]} ssl; ssl_certificate "{temp}/cert.pem"; ssl_certificate_key "{temp}/key.pem"; root "{work}"; }}
 }}
 '''
             (work / "nginx.conf").write_text(config)
@@ -143,7 +146,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             page = response.read().decode()
             assert "Проверяем браузер" in page
         browser_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
-        payload = json.dumps({"ticket": browser_ticket, "signals": {"webdriver": True, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        payload = json.dumps({"ticket": browser_ticket, "signals": {"webdriver": False, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
         with open_url(issuer + '/__botfilter/browser-check', data=payload, headers={'Content-Type': 'application/json'}) as response:
             check_cookie = response.headers['Set-Cookie'].split(';', 1)[0]
             assert check_cookie.startswith('botfilter_check=')
@@ -152,8 +155,6 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert 'Проверим, что вы человек' in page
         context = re.search(r'data-flow="([A-Za-z0-9_-]+)"', page)
         assert context
-        with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Flow': context.group(1)}) as response:
-            assert response.status == 204
         try:
             open_url(storage + "/mod/1?download=1", data=b"upload", headers=suspicious)
             raise AssertionError("unsafe request bypassed required validation")
@@ -167,14 +168,22 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert "Проверим, что вы человек" in response.read().decode()
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
+        signals = {'X-Botfilter-Signals': json.dumps({'webdriver': False, 'languages': 2})}
+        try:
+            open_url(challenge_url, headers=signals.copy())
+            raise AssertionError("automatic flow issued a CAPTCHA without escalation")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
         for _ in range(100):
             try:
-                with open_url(challenge_url) as response: challenge = json.load(response)
+                with open_url(challenge_url, headers={**signals, 'Cookie': check_cookie}) as response: challenge = json.load(response)
                 break
             except urllib.error.HTTPError as error:
                 if error.code != 503: raise
                 time.sleep(0.05)
         else: raise RuntimeError("CAPTCHA pool did not fill")
+        with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']}) as response:
+            assert response.status == 204
         assert challenge["return_to"] == storage + "/mod/2?download=1"
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
         solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
@@ -189,9 +198,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             open_url(issuer + "/__botfilter/page?return_token=" + token + "A")
             raise AssertionError("modified redirect token was accepted")
         except urllib.error.HTTPError as error: assert error.code == 403
-        if os.environ.get("BOTFILTER_BROWSER_TEST") == "1":
+        if browser_test:
             script = subprocess.check_output(["wslpath", "-w", str(root / "web/test_browser.mjs")], text=True).strip()
-            subprocess.run([os.environ.get("BOTFILTER_WINDOWS_NODE", "/mnt/c/Program Files/nodejs/node.exe"), script, issuer, storage, str(helper), str(temp / "secret"), os.environ.get("BOTFILTER_BROWSER_EXE", ""), wsl_address], check=True, timeout=60)
+            subprocess.run([os.environ.get("BOTFILTER_WINDOWS_NODE", "/mnt/c/Program Files/nodejs/node.exe"), script, *[f"https://127.0.0.1:{port}" for port in ports]], check=True, timeout=60)
         def funnel_events(mode):
             result = []
             for line in (temp / mode / 'nginx.log').read_text(errors='replace').splitlines():

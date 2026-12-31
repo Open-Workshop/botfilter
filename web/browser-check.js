@@ -23,6 +23,13 @@ async function check() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ticket: script.dataset.ticket, signals }),
   });
+  if (response.status === 403) {
+    document.title = 'Доступ ограничен';
+    const status = document.querySelector('[role=status]');
+    status.textContent = 'Доступ ограничен.';
+    document.querySelector('main').replaceChildren(status);
+    return;
+  }
   if (!response.ok) throw new Error('Проверка временно недоступна. Обновите страницу.');
   try { sessionStorage.setItem(attempt, String(Date.now())); } catch {}
   window.location.reload();

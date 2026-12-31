@@ -119,8 +119,17 @@ impl Drop for Guard {
     }
 }
 
-/// Runs only after both challenges succeed. A full probe set fails closed.
+/// Consume an authenticated check, issuance or verification key. A full probe set fails closed.
 pub unsafe fn consume(zone: *mut ngx_shm_zone_t, ticket: &str, now: u64, ttl: u64) -> Result {
+    unsafe { lookup(zone, ticket, now, Some(ttl)) }
+}
+
+/// Avoid taking a prepared CAPTCHA on retries. The later consume is still atomic.
+pub unsafe fn available(zone: *mut ngx_shm_zone_t, ticket: &str, now: u64) -> Result {
+    unsafe { lookup(zone, ticket, now, None) }
+}
+
+unsafe fn lookup(zone: *mut ngx_shm_zone_t, ticket: &str, now: u64, ttl: Option<u64>) -> Result {
     if zone.is_null() {
         return Result::Full;
     }
@@ -157,9 +166,11 @@ pub unsafe fn consume(zone: *mut ngx_shm_zone_t, ticket: &str, now: u64, ttl: u6
     let Some(slot) = free else {
         return Result::Full;
     };
-    unsafe {
-        (*slot).digest = digest;
-        (*slot).expires = now.saturating_add(ttl);
+    if let Some(ttl) = ttl {
+        unsafe {
+            (*slot).digest = digest;
+            (*slot).expires = now.saturating_add(ttl);
+        }
     }
     Result::Accepted
 }
