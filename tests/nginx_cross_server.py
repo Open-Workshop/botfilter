@@ -100,11 +100,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     time.sleep(0.05)
             else: raise RuntimeError("nginx did not start")
         with open_url(issuer + "/mod/1") as response:
-            warm_cookie = response.headers["Set-Cookie"]
-            assert "Domain=bf.test" in warm_cookie
+            assert "Set-Cookie" not in response.headers
         suspicious = {"Sec-CH-UA": '"Chromium";v="140"'}
-        with open_url(storage + "/mod/1", headers={**suspicious, "Cookie": warm_cookie.split(';', 1)[0]}) as response:
-            assert response.read() == b"ok"
         try:
             open_url(storage + "/mod/1?download=1", headers=suspicious)
             raise AssertionError("validator did not redirect to issuer")
@@ -126,6 +123,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         auto_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', auto_page).group(1)
         payload = json.dumps({'ticket': auto_ticket, 'signals': {'webdriver': False, 'languages': 2, 'screen_width': 1920, 'screen_height': 1080}}).encode()
         with open_url(issuer + '/__botfilter/browser-check', data=payload, headers={'Content-Type': 'application/json'}) as response:
+            assert 'Domain=bf.test' in response.headers['Set-Cookie']
             auto_session = response.headers['Set-Cookie'].split(';', 1)[0]
         assert auto_session.startswith('botfilter=')
         try:

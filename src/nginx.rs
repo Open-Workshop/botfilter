@@ -35,8 +35,10 @@ use crate::{
     replay,
     runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
-    token::{FlowContext, Tokens},
+    token::{BACKGROUND_SECONDS, BackgroundCheck, BackgroundState, FlowContext, Tokens},
 };
+
+mod background;
 
 struct MainConf {
     prepared: Option<PreparedRuntime>,
@@ -71,6 +73,8 @@ impl HttpModule for Module {
         for (mut name, field) in [
             (ngx_string!("botfilter_crawler_status"), 0),
             (ngx_string!("botfilter_crawler_engine"), 1),
+            (ngx_string!("botfilter_html_head"), 2),
+            (ngx_string!("botfilter_background_id"), 3),
         ] {
             let var =
                 unsafe { ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE as _) };
@@ -78,7 +82,7 @@ impl HttpModule for Module {
                 return Status::NGX_ERROR.into();
             }
             unsafe {
-                (*var).get_handler = Some(crawler_variable);
+                (*var).get_handler = Some(botfilter_variable);
                 (*var).data = field;
             }
         }
@@ -288,9 +292,11 @@ unsafe extern "C" fn exit_process(_: *mut ngx_cycle_t) {
 }
 
 // A single request-owned snapshot keeps both variables consistent even when a
-// DNS worker completes between proxy header evaluations. No allocation for humans.
+// DNS worker completes between proxy header evaluations.
 #[derive(Clone, Copy)]
-struct CrawlerContext {
+struct RequestContext {
+    background: bool,
+    background_id: ngx_str_t,
     status: CrawlerStatus,
     engine: [u8; MAX_ENGINE_LEN],
     len: usize,
@@ -301,13 +307,15 @@ fn store_crawler(request: &http::Request, identity: CrawlerIdentity<'_>) -> bool
         request.set_module_ctx(ptr::null_mut(), Module::module());
         return true;
     };
-    let mut ctx = CrawlerContext {
+    let mut ctx = RequestContext {
+        background: false,
+        background_id: ngx_str_t::default(),
         status: identity.status,
         engine: [0; MAX_ENGINE_LEN],
         len: engine.len(),
     };
     ctx.engine[..engine.len()].copy_from_slice(engine.as_bytes());
-    let storage = request.pool().alloc_type::<CrawlerContext>();
+    let storage = request.pool().alloc_type::<RequestContext>();
     if storage.is_null() {
         return false;
     }
@@ -317,14 +325,27 @@ fn store_crawler(request: &http::Request, identity: CrawlerIdentity<'_>) -> bool
     true
 }
 
-unsafe extern "C" fn crawler_variable(
+unsafe extern "C" fn botfilter_variable(
     raw: *mut ngx_http_request_t,
     value: *mut ngx_http_variable_value_t,
     field: usize,
 ) -> ngx_int_t {
     let request = unsafe { http::Request::from_ngx_http_request(raw) };
-    let ctx = request.get_module_ctx::<CrawlerContext>(Module::module());
+    if field == 2 {
+        // The sub_filter module evaluates its dynamic match in the response
+        // header filter, before committing cookies or starting compression.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            background::prepare_html(request)
+        }));
+        let Ok(Ok(enabled)) = result else {
+            return Status::NGX_ERROR.into();
+        };
+        return unsafe { variable_value(value, if enabled { b"<head>" } else { b"" }) };
+    }
+    let ctx = request.get_module_ctx::<RequestContext>(Module::module());
     let bytes: &[u8] = match (field, ctx) {
+        (3, Some(c)) if !c.background_id.data.is_null() => c.background_id.as_bytes(),
+        (3, _) => b"",
         (1, Some(c)) => &c.engine[..c.len],
         (1, None) => b"none",
         _ => match ctx.map(|c| c.status).unwrap_or(CrawlerStatus::NotClaimed) {
@@ -334,6 +355,10 @@ unsafe extern "C" fn crawler_variable(
             CrawlerStatus::Impersonated => b"impersonated",
         },
     };
+    unsafe { variable_value(value, bytes) }
+}
+
+unsafe fn variable_value(value: *mut ngx_http_variable_value_t, bytes: &[u8]) -> ngx_int_t {
     // Values reference static data or the request pool. Do not cache a lookup
     // made during the rewrite phase, before the access handler has run.
     // NGINX may supply uninitialized space. Initialize all bitfields before setting them.
@@ -375,7 +400,11 @@ fn record_funnel(worker: &Worker, event: &'static str, flow: &FlowContext, detai
         flow,
         worker.runtime.config().node_mode,
         u64::try_from(timestamp.as_millis()).unwrap_or(u64::MAX),
-        worker.runtime.config().challenge_ttl_seconds,
+        if event.starts_with("botfilter.background_") {
+            BACKGROUND_SECONDS
+        } else {
+            worker.runtime.config().challenge_ttl_seconds
+        },
         detail,
     ));
 }
@@ -634,6 +663,13 @@ fn handle(request: &mut http::Request) -> Status {
                     &runtime.browser_check_script,
                 );
             }
+            "/background" if method == "POST" => {
+                return begin_json_body(
+                    request,
+                    runtime.config().max_verify_body_bytes,
+                    Some(background::ready),
+                );
+            }
             "/browser-check" if method == "POST" => {
                 return begin_browser_check(request, runtime.config().max_verify_body_bytes);
             }
@@ -794,17 +830,25 @@ fn handle(request: &mut http::Request) -> Status {
             runtime.evaluate_policy(&incoming)
         };
         let mut flow = None;
-        if runtime.config().enforcement_mode == EnforcementMode::Enforce {
-            if let Ok(decision) = &mut decision {
-                if decision.policy_evaluated && decision.action != Action::Deny {
-                    if let Some(result) = browser_result(request, runtime, &user_agent, now)
-                        .filter(|flow| flow.origin_host == host)
-                    {
-                        flow = Some(result);
-                        decision.action = Action::Challenge;
-                        decision.reason = "browser_check_escalated".into();
-                    }
-                }
+        if runtime.config().enforcement_mode == EnforcementMode::Enforce
+            && let Ok(decision) = &mut decision
+            && decision.policy_evaluated
+            && decision.action != Action::Deny
+        {
+            if let Some(result) = browser_result(request, runtime, &user_agent, now)
+                .filter(|flow| flow.origin_host == host)
+            {
+                flow = Some(result);
+                decision.action = Action::Challenge;
+                decision.reason = "browser_check_escalated".into();
+            }
+            if let Some(check) = cookie.as_deref().and_then(|value| {
+                runtime
+                    .verifier()
+                    .open_background(value, &user_agent, now)
+                    .ok()
+            }) {
+                background::enforce(worker, &check, decision, now);
             }
         }
         if let Ok(decision) = &mut decision {
@@ -859,21 +903,16 @@ fn handle(request: &mut http::Request) -> Status {
                 }
                 match decision.action {
                     Action::Allow => {
+                        // A request alone (including an asset or API call) cannot
+                        // mint a shared session before the browser has answered.
                         if decision.policy_evaluated
-                            && runtime.config().node_mode != NodeMode::Validator
+                            && crawler.status == CrawlerStatus::NotClaimed
+                            && method == "GET"
+                            && runtime.website_path(host, &path)
+                            && request.is_main()
+                            && !background::arm(request)
                         {
-                            let Ok(session) = runtime.session_for_allowed_request(&user_agent, now)
-                            else {
-                                return Status::NGX_ERROR;
-                            };
-                            if !set_session_cookie(
-                                request,
-                                &runtime.config().cookie_name,
-                                &runtime.config().cookie_domain,
-                                &session,
-                            ) {
-                                return Status::NGX_ERROR;
-                            }
+                            return Status::NGX_ERROR;
                         }
                         Status::NGX_DECLINED
                     }
@@ -1080,7 +1119,7 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
             }
             let allowed = decision.action == Action::Allow;
             let result = if allowed {
-                runtime.session_for_allowed_request(&ua, now)
+                runtime.session_after_browser_check(&ua, now)
             } else {
                 runtime
                     .verifier()

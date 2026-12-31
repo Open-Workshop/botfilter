@@ -1,6 +1,6 @@
-"""Summarise observed CAPTCHA flows without storing state on NGINX nodes.
+"""Summarise CAPTCHA and background browser checks without storing state on NGINX nodes.
 
-Only challenge_offered defines the cohort. Outcomes are joined by random flow ID,
+Each cohort starts at the corresponding offered event. Outcomes are joined by random flow ID,
 including events from another server. Counts are best effort: the producer's
 bounded telemetry queue and the downstream collector can lose events.
 """
@@ -15,18 +15,27 @@ import urllib.parse
 import urllib.request
 
 EVENT_PREFIX = 'botfilter.challenge_'
+BACKGROUND = 'botfilter.background_'
 
 
 def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
     if not (0 <= start_ms < end_ms <= as_of_ms) or grace_ms < 0:
         raise ValueError('invalid cohort, report time or ingestion grace')
     flows = {}
+    background = {}
     for event in events:
         kind, flow_id = event.get('event'), event.get('flow_id')
         timestamp, ttl = event.get('timestamp_unix_ms'), event.get('challenge_ttl_seconds')
-        if not (isinstance(kind, str) and kind.startswith(EVENT_PREFIX) and isinstance(flow_id, str)
+        if not (isinstance(kind, str) and kind.startswith((EVENT_PREFIX, BACKGROUND)) and isinstance(flow_id, str)
                 and flow_id and isinstance(timestamp, int) and isinstance(ttl, int) and 1 <= ttl <= 3600
                 and start_ms <= timestamp <= as_of_ms):
+            continue
+        if kind.startswith(BACKGROUND):
+            check = background.setdefault(flow_id, {'offered': None, 'seen': set()})
+            if kind == BACKGROUND + 'offered' and timestamp < end_ms:
+                if check['offered'] is None or timestamp < check['offered']['timestamp_unix_ms']:
+                    check['offered'] = event
+            check['seen'].add(kind.removeprefix(BACKGROUND))
             continue
         flow = flows.setdefault(flow_id, {'offered': None, 'last_issue': None, 'seen': set()})
         flow['seen'].add(kind)
@@ -70,7 +79,23 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
             item['expired_without_success'] += int(expired)
             item['awaiting_outcome'] += int(not passed and not denied and not expired)
             item['inconsistent_flows'] += int((passed and not issued) or (viewed and not page))
-    return {'totals': total,
+    # A missing callback may just be a closed tab. Count actual enforcement
+    # separately, even if several requests hit the same expired marker.
+    checks = dict.fromkeys(('offered', 'passed', 'denied', 'escalated',
+                            'timed_out', 'expired_without_callback', 'awaiting_outcome'), 0)
+    for check in background.values():
+        offer = check['offered']
+        if offer is None:
+            continue
+        checks['offered'] += 1
+        for outcome in ('denied', 'timeout', 'escalated', 'passed'):
+            if outcome in check['seen']:
+                checks['timed_out' if outcome == 'timeout' else outcome] += 1
+                break
+        else:
+            deadline = offer['timestamp_unix_ms'] + offer['challenge_ttl_seconds'] * 1000
+            checks['expired_without_callback' if as_of_ms >= deadline + grace_ms else 'awaiting_outcome'] += 1
+    return {'totals': total, 'background_checks': checks,
             'groups': [{'reason': reason, 'origin_host': host, 'origin_method': method, **values}
                        for (reason, host, method), values in sorted(groups.items())],
             'flows_without_offer_in_cohort': sum(flow['offered'] is None for flow in flows.values())}
@@ -125,7 +150,7 @@ def fetch_events(url, index, authorization, start_ms, as_of_ms, page_size, max_e
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Group CAPTCHA events by original challenge decision')
+    parser = argparse.ArgumentParser(description='Report CAPTCHA and background browser checks separately')
     for name in ('url', 'index', 'authorization-env', 'cohort-start', 'cohort-end', 'as-of', 'scroll'):
         parser.add_argument('--' + name, required=True)
     for name in ('grace-seconds', 'page-size', 'max-events'):

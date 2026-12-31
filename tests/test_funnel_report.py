@@ -74,6 +74,23 @@ class FunnelReportTest(unittest.TestCase):
         self.assertEqual(china['expired_without_success'], 1)
         self.assertEqual(china['unavailable_flows'], 1)
 
+    def test_background_outcomes_and_abandonment_are_separate_from_captcha(self):
+        def bg(key, kind, when):
+            return {**event(key, kind, when, ttl=300), 'event': 'botfilter.background_' + kind}
+        rows = [bg(str(i), 'offered', 1000) for i in range(5)] + [
+            bg('0', 'passed', 1200), bg('1', 'denied', 1200), bg('2', 'escalated', 1200),
+            bg('3', 'timeout', 301000), bg('3', 'timeout', 302000), bg('3', 'offered', 1100),
+            bg('5', 'offered', 300000), bg('6', 'offered', 301000),
+            event('different', 'offered', 1100, reason='background_timeout'),
+        ]
+        data = report.summarize(reversed(rows), 1000, 301000, 310000, 1000)
+        self.assertEqual(data['background_checks'], {
+            'offered': 6, 'passed': 1, 'denied': 1, 'escalated': 1,
+            'timed_out': 1, 'expired_without_callback': 1, 'awaiting_outcome': 1,
+        })
+        self.assertEqual(data['totals']['offered'], 1)
+        self.assertEqual(data['flows_without_offer_in_cohort'], 0)
+
     def test_grace_period_missing_events_and_cohort_boundary(self):
         rows = [event('flow', 'offered', 1000), event('flow', 'viewed', 1001),
                 event('flow', 'passed', 2000), event('outside', 'offered', 2000)]

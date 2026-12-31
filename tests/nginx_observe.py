@@ -23,12 +23,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", "text/html" if self.path in ("/crawler", "/allow") else "text/plain")
         if self.path == "/crawler":
             for key in ("X-Crawler-Status", "X-Crawler-Engine"):
                 self.send_header(key, ",".join(self.headers.get_all(key, [])))
         self.end_headers()
-        self.wfile.write(b"upstream:" + body)
+        self.wfile.write(b"<html><head></head><body>bot</body></html>" if self.path == "/crawler" or (self.path == "/allow" and self.headers.get("X-Test-HTML")) else b"upstream:" + body)
 
     do_GET = handle_request
     do_POST = handle_request
@@ -100,7 +100,7 @@ def run_case(temp, upstream_port, role, mode):
     }.items():
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
-    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
+    source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1", "localhost"]')
     source = source.replace('api_hosts = []', 'api_hosts = ["127.0.0.1"]')
     source += '''
 [[crawlers.rules]]
@@ -142,6 +142,8 @@ networks = ["192.0.2.0/24"]
     port = free_port()
     # Observe mode must not need the CAPTCHA verification pool.
     pool = 'thread_pool botfilter threads=2 max_queue=32;' if mode == "enforce" else ''
+    sub_filter = b"--with-http_sub_module" in subprocess.run([str(NGINX), "-V"], capture_output=True).stderr
+    injection = f'include "{ROOT / "examples/background.conf"}";' if sub_filter else ""
     config = f'''
 load_module "{MODULE}";
 daemon off; master_process on; worker_processes 2;
@@ -150,6 +152,7 @@ error_log "{work}/nginx.error.log" notice; pid "{work}/nginx.pid";
 events {{ worker_connections 128; }}
 http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
   server {{ listen 127.0.0.1:{port}; location / {{
+    {injection}
     proxy_set_header X-Crawler-Status $botfilter_crawler_status;
     proxy_set_header X-Crawler-Engine $botfilter_crawler_engine;
     proxy_pass http://127.0.0.1:{upstream_port};
@@ -180,11 +183,12 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 *([("Browser", ("not_claimed", "none"))] if mode == "observe" else []),
             ]:
                 probe = urllib.request.Request(base + "/crawler", headers={
-                    "User-Agent": ua, "X-Crawler-Status": "verified", "X-Crawler-Engine": "client",
+                    "Host": "localhost", "User-Agent": ua, "X-Crawler-Status": "verified", "X-Crawler-Engine": "client",
                 })
                 with urllib.request.urlopen(probe, timeout=5) as response:
                     actual = response.headers["X-Crawler-Status"], response.headers["X-Crawler-Engine"]
                     assert actual == expected, (role, mode, ua, actual)
+                    assert "Set-Cookie" not in response.headers and b"data-background=" not in response.read()
             if mode == "observe":
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
                     conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')
@@ -237,7 +241,11 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 status, _, _ = request(base, "/deny")
                 assert status == 403, status
                 status, headers, _ = request(base, "/allow")
-                assert status == 200 and "Set-Cookie" in headers, (status, headers)
+                assert status == 200 and "Set-Cookie" not in headers, (status, headers)
+                if sub_filter and role != "validator":
+                    req = urllib.request.Request(base + "/allow", headers={"Host": "localhost", "User-Agent": "observation-test", "X-Test-HTML": "yes"})
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        assert "Set-Cookie" in response.headers and b"data-background=" in response.read()
                 preflight = urllib.request.Request(base + '/any', method='OPTIONS', headers={'Origin': 'https://site.test', 'Access-Control-Request-Method': 'POST', 'User-Agent': 'observation-test'})
                 with urllib.request.urlopen(preflight, timeout=5) as response:
                     assert response.status == 200

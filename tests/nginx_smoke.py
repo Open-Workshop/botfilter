@@ -1,4 +1,5 @@
 """Local smoke test; BOTFILTER_NGINX and BOTFILTER_MODULE select matching builds."""
+import gzip
 import json
 import concurrent.futures
 import os
@@ -46,6 +47,16 @@ with tempfile.TemporaryDirectory(prefix="botfilter-nginx-") as temp:
     (temp / "mod/1").write_text("ok")
     (temp / "mod/2").write_text("ok")
     (temp / "index.html").write_text("ok")
+    html = b"<!doctype html><html><head><title>demo</title></head><body>ok</body></html>"
+    (temp / "page.html").write_bytes(html)
+    (temp / "data.json").write_bytes(b'{"html":"<head>"}')
+    (temp / "readme.html").write_bytes(html)
+    (temp / "encoded.html").write_bytes(gzip.compress(html))
+    (temp / "api").mkdir()
+    (temp / "api/page.html").write_bytes(html)
+    sub_filter = b"--with-http_sub_module" in subprocess.run([str(nginx), "-V"], capture_output=True).stderr
+    injection = f'include "{root / "examples/background.conf"}";' if sub_filter else ""
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -63,7 +74,12 @@ http {{
     access_log off;
     client_body_buffer_size 16k;
     botfilter_config "{temp}/botfilter.toml";
-    server {{ listen 127.0.0.1:{port}; root "{temp}"; }}
+    server {{ listen 127.0.0.1:{port}; root "{temp}";
+        gzip on; gzip_min_length 1;
+        {injection}
+        location = /readme.html {{ add_header Content-Disposition attachment; }}
+        location = /encoded.html {{ add_header Content-Encoding gzip; }}
+    }}
 }}
 '''
     (temp / "nginx.conf").write_text(config)
@@ -115,11 +131,75 @@ http {{
             referred = {**clean, "Referer": "https://example.org/"}
             with urllib.request.urlopen(urllib.request.Request(base + path, headers=referred), timeout=3) as response:
                 assert response.read() == b"ok"
-                warm = response.headers["Set-Cookie"].split(";", 1)[0]
-            with urllib.request.urlopen(urllib.request.Request(base + path, headers={**clean, "Cookie": warm}), timeout=3) as response:
-                assert response.read() == b"ok"
+                assert "Set-Cookie" not in response.headers
+        if sub_filter:
+            def visit(cookie="", **extra):
+                headers = {**referred, "Cookie": cookie, **extra}
+                return urllib.request.urlopen(urllib.request.Request(base + "/page.html", headers=headers), timeout=3)
+
+            def background():
+                with visit(**{"Accept-Encoding": "gzip"}) as response:
+                    assert response.headers["Content-Encoding"] == "gzip", response.headers
+                    page = gzip.decompress(response.read())
+                    assert page.count(b'data-background=') == 1 and b"<title>demo" in page, page[:120]
+                    assert "no-store" in response.headers["Cache-Control"]
+                    assert "HttpOnly" in response.headers["Set-Cookie"]
+                    marker = response.headers["Set-Cookie"].split(";", 1)[0]
+                    check_id = re.search(rb'data-background="([A-Za-z0-9_-]+)"', page).group(1).decode()
+                    return marker, check_id
+
+            def answer(marker, check_id, width=1920, webdriver=False):
+                data = {"id": check_id, "signals": {"webdriver": webdriver, "languages": 2,
+                                                     "screen_width": width, "screen_height": 1080}}
+                req = urllib.request.Request(base + "/__botfilter/background", data=json.dumps(data).encode(),
+                                             headers={"Cookie": marker, "Content-Type": "application/json",
+                                                      "Sec-Fetch-Site": "same-origin", "User-Agent": clean["User-Agent"]})
+                try:
+                    with urllib.request.urlopen(req, timeout=3) as response:
+                        return response.status, response.headers["Set-Cookie"].split(";", 1)[0], json.load(response)
+                except urllib.error.HTTPError as error:
+                    return error.code, (error.headers.get("Set-Cookie") or "").split(";", 1)[0], error.read()
+
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/page.html", headers=referred)) as response:
+                assert response.read() == html and "Set-Cookie" not in response.headers
+            for path, expected in [("/data.json", b'{"html":"<head>"}'), ("/readme.html", html)]:
+                with urllib.request.urlopen(urllib.request.Request(base + path, headers=referred)) as response:
+                    assert response.read() == expected and "Set-Cookie" not in response.headers, path
+            with urllib.request.urlopen(urllib.request.Request(base + "/encoded.html", headers=referred)) as response:
+                assert gzip.decompress(response.read()) == html and "Set-Cookie" not in response.headers
+            marker, check_id = background()
+            with visit(marker) as response:
+                assert check_id.encode() in response.read() and "Set-Cookie" not in response.headers
+            assert answer(marker, "wrong-id")[0] == 409
+            status, warm, result = answer(marker, check_id)
+            assert status == 200 and result == {"ok": True} and warm != marker
+            assert answer(marker, check_id)[0] == 409
+            with visit(warm) as response:
+                assert response.read() == html and "Set-Cookie" not in response.headers
+            marker, check_id = background()
+            status, escalated, result = answer(marker, check_id, width=1080)
+            assert status == 200 and result == {"challenge": True}
+            assert "data-flow=" in forbidden(urllib.request.Request(base + "/page.html", headers={**referred, "Cookie": escalated}))
+            marker, check_id = background()
+            status, blocked, _ = answer(marker, check_id, webdriver=True)
+            assert status == 403 and blocked
+            assert "data-flow=" not in forbidden(urllib.request.Request(base + "/page.html", headers={**referred, "Cookie": blocked}))
+            print("Background checks: gzip HTML, pending reload, API exclusion, pass, replay, CAPTCHA and denial")
+            if os.environ.get("BOTFILTER_TIMEOUT_TEST") == "1":
+                started = time.time()
+                marker, check_id = background()
+                time.sleep(260)
+                with visit(marker) as response:
+                    assert check_id.encode() in response.read() and "Set-Cookie" not in response.headers
+                while time.time() < started + 301:
+                    time.sleep(1)
+                page = forbidden(urllib.request.Request(base + "/page.html", headers={**referred, "Cookie": marker}))
+                assert "data-flow=" in page and "data-background=" not in page
+                assert answer(marker, check_id)[2] == {"challenge": True}
+                print("Background deadline survived reload, refused late pass")
+
         for headers in [{**clean, "User-Agent": "Mozilla/5.0 HeadlessChrome/140.0"},
-                        {**clean, "Sec-CH-UA": '"HeadlessChrome";v="140"', "Cookie": warm}]:
+                        {**clean, "Sec-CH-UA": '"HeadlessChrome";v="140"'}]:
             for path in ["/", "/mod/1", "/__botfilter/challenge"]:
                 page = forbidden(urllib.request.Request(base + path, headers=headers))
                 assert "data-ticket" not in page and "data-flow" not in page and "image_data_url" not in page

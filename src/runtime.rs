@@ -330,6 +330,12 @@ impl Runtime {
         &self.config
     }
 
+    pub fn website_path(&self, host: &str, path: &str) -> bool {
+        self.config.node_mode != NodeMode::Validator
+            && !self.config.is_api_host(host)
+            && !self.policy.is_api_path(path)
+    }
+
     pub fn browser_check_context(
         &self,
         ip: IpAddr,
@@ -356,7 +362,7 @@ impl Runtime {
             .map_err(|error| anyhow::anyhow!("Lua browser check policy: {error}"))
     }
 
-    pub fn session_for_allowed_request(
+    pub fn session_after_browser_check(
         &self,
         user_agent: &str,
         now: u64,

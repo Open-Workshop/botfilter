@@ -32,7 +32,7 @@ pub enum Action {
 pub struct Decision {
     pub action: Action,
     pub reason: String,
-    /// Only a policy-evaluated allow may receive a pre-emptive shared session.
+    /// Distinguishes normal traffic from exemptions and already validated sessions.
     pub policy_evaluated: bool,
 }
 
@@ -93,7 +93,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    fn is_api_path(&self, path: &str) -> bool {
+    pub(crate) fn is_api_path(&self, path: &str) -> bool {
         self.api_prefixes
             .iter()
             .any(|prefix| path_matches(path, prefix))

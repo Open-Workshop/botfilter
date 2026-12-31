@@ -22,6 +22,8 @@ const REDIRECT_AAD: &[u8] = b"botfilter/redirect/v1";
 const FLOW_AAD: &[u8] = b"botfilter/flow/v1";
 const BROWSER_CHECK_AAD: &[u8] = b"botfilter/browser-check/v1";
 const BROWSER_RESULT_AAD: &[u8] = b"botfilter/browser-result/v1";
+const BACKGROUND_AAD: &[u8] = b"botfilter/background/v1";
+pub const BACKGROUND_SECONDS: u64 = 300;
 const MAX_TOKEN_LEN: usize = 16_384;
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +67,27 @@ struct BrowserTicket {
 struct BrowserResult {
     flow: FlowContext,
     signals: crate::policy::BrowserCheckSignals,
+}
+
+/// This token can require additional checks, but can never grant a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BackgroundState {
+    Pending,
+    Challenge,
+    Denied,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackgroundCheck {
+    pub flow: FlowContext,
+    pub state: BackgroundState,
+}
+
+impl BackgroundCheck {
+    pub fn timed_out(&self, now: u64) -> bool {
+        self.state == BackgroundState::Pending
+            && now.saturating_sub(self.flow.issued) >= BACKGROUND_SECONDS
+    }
 }
 
 pub struct RedirectGrant {
@@ -340,6 +363,27 @@ impl Tokens {
         Ok(flow)
     }
 
+    pub fn seal_background(&self, check: &BackgroundCheck) -> anyhow::Result<String> {
+        self.seal(check, BACKGROUND_AAD)
+    }
+
+    pub fn open_background(
+        &self,
+        token: &str,
+        user_agent: &str,
+        now: u64,
+    ) -> anyhow::Result<BackgroundCheck> {
+        // Keep the original deadline even after expiry. Only success replaces
+        // this marker with a session. Reloads cannot restart the grace period.
+        let check: BackgroundCheck = self.open(token, BACKGROUND_AAD)?;
+        ensure!(check.flow.issued <= now, "future background check");
+        ensure!(
+            bool::from(check.flow.user_agent.ct_eq(&hash_ua(user_agent))),
+            "user agent mismatch"
+        );
+        Ok(check)
+    }
+
     pub fn valid_session(&self, token: &str, user_agent: &str, now: u64) -> bool {
         self.session_bounds(token, user_agent, now).is_some()
     }
@@ -481,6 +525,46 @@ fn check_time(issued: u64, now: u64, ttl: u64) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use caprs::click;
+
+    #[test]
+    fn background_marker_is_not_a_pass_and_does_not_expire_into_a_new_grace_period() {
+        let tokens = Tokens::new(&[8; 32], 60, 3600, 1, "0".into(), [1; 32]).unwrap();
+        let flow = tokens
+            .new_flow(
+                "background",
+                "site.test",
+                "GET",
+                "browser",
+                100,
+                BrowserCheckContext::default(),
+            )
+            .unwrap();
+        let marker = BackgroundCheck {
+            flow,
+            state: BackgroundState::Pending,
+        };
+        let token = tokens.seal_background(&marker).unwrap();
+        assert!(!tokens.valid_session(&token, "browser", 100));
+        assert!(tokens.open_flow(&token, "browser", 100).is_err());
+        assert!(tokens.open_background(&token, "other", 100).is_err());
+        assert!(tokens.open_background(&token, "browser", 99).is_err());
+        assert!(
+            !tokens
+                .open_background(&token, "browser", 399)
+                .unwrap()
+                .timed_out(399)
+        );
+        for now in [400, 401, 100000] {
+            assert!(
+                tokens
+                    .open_background(&token, "browser", now)
+                    .unwrap()
+                    .timed_out(now)
+            );
+        }
+        let session = tokens.issue_session("browser", 110).unwrap();
+        assert!(tokens.open_background(&session, "browser", 110).is_err());
+    }
 
     #[test]
     fn challenge_requires_both_answers_and_sessions_are_bounded_and_bound_to_ua() {

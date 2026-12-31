@@ -3,6 +3,19 @@ import { browserSignals } from './browser-signals.js';
 const script = document.currentScript;
 const endpoint = new URL('.', script.src);
 
+async function backgroundCheck(id) {
+  const response = await fetch(new URL('background', endpoint), {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, signals: browserSignals() }),
+  });
+  // Another tab may already have completed this flow. A missing cookie or
+  // a network failure must not reload the site or touch the application's DOM.
+  if (response.status === 403 || (response.ok && (await response.json()).challenge)) {
+    window.location.reload();
+  }
+}
+
 async function check() {
   const attempt = 'botfilter:browser-check:' + location.pathname + location.search;
   try {
@@ -32,7 +45,11 @@ async function check() {
   window.location.reload();
 }
 
-check().catch(error => {
+if (script.dataset.background) {
+  backgroundCheck(script.dataset.background).catch(() => {
+    // The server retains the original deadline. A later navigation can retry.
+  });
+} else check().catch(error => {
   document.querySelector('progress').hidden = true;
   document.querySelector('[role=status]').textContent = error.message || 'Не удалось проверить браузер.';
 });

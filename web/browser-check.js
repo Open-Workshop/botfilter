@@ -12,6 +12,19 @@
   // check-page.js
   var script = document.currentScript;
   var endpoint = new URL(".", script.src);
+  async function backgroundCheck(id) {
+    const response = await fetch(new URL("background", endpoint), {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      keepalive: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, signals: browserSignals() })
+    });
+    if (response.status === 403 || response.ok && (await response.json()).challenge) {
+      window.location.reload();
+    }
+  }
   async function check() {
     const attempt = "botfilter:browser-check:" + location.pathname + location.search;
     try {
@@ -45,7 +58,10 @@
     }
     window.location.reload();
   }
-  check().catch((error) => {
+  if (script.dataset.background) {
+    backgroundCheck(script.dataset.background).catch(() => {
+    });
+  } else check().catch((error) => {
     document.querySelector("progress").hidden = true;
     document.querySelector("[role=status]").textContent = error.message || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0431\u0440\u0430\u0443\u0437\u0435\u0440.";
   });
