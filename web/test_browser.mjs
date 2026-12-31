@@ -32,6 +32,16 @@ async function check(engine, executablePath) {
       if (refusal) {
         const rejected = await refusal;
         assert.equal(rejected.status(), 403);
+        const request = rejected.request();
+        const signals = endpoint.endsWith('/browser-check')
+          ? request.postDataJSON().signals
+          : JSON.parse(request.headers()['x-botfilter-signals']);
+        assert.deepEqual(signals, await page.evaluate(() => ({
+          webdriver: navigator.webdriver === true,
+          languages: navigator.languages?.length || 0,
+          screen_width: screen.width,
+          screen_height: screen.height,
+        })));
         assert.equal((await rejected.json()).error, 'denied');
         await page.getByText('Доступ ограничен.', { exact: true }).waitFor({ timeout: 3000 });
       } else {

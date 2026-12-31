@@ -36,7 +36,16 @@ with tempfile.TemporaryDirectory(prefix='botfilter-funnel-') as name:
     temp = pathlib.Path(name)
     (temp / 'logs').mkdir()
     (temp / 'secret').write_bytes(os.urandom(32))
-    (temp / 'policy.lua').write_text('return function(r) if r.stage == "verification" then return {action="allow", reason="passed"} end return {action="challenge", reason="risk_test"} end\n')
+    (temp / 'policy.lua').write_text("""
+return function(r)
+    if r.stage == "request" then return {action="challenge", reason="risk_test"} end
+    if r.stage == "browser_check" and r.direct and r.webdriver == false and r.languages == 2
+        and r.screen_width == 1600 and r.screen_height == 1600 then
+        return {action="challenge", reason="screen_test"}
+    end
+    return {action="deny", reason="missing_browser_context"}
+end
+""")
     source = (root / 'examples/botfilter.toml').read_text()
     source = source.split('\n[[crawlers.rules]]')[0] + '\nrules = []\n'
     source = source.replace('monitored_hosts = ["example.test"]', 'monitored_hosts = ["127.0.0.1"]')
@@ -72,8 +81,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         assert match and b'risk_test' not in page
         flow = match.group(1).decode()
         assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 403
+        signals = {'webdriver': False, 'languages': 2, 'screen_width': 1600, 'screen_height': 1600}
         for _ in range(100):
-            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow, 'X-Botfilter-Signals': json.dumps({'webdriver': False, 'languages': 2})})
+            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow, 'X-Botfilter-Signals': json.dumps(signals)})
             if status == 200: break
             assert status == 503
             time.sleep(.05)
@@ -82,7 +92,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']})[0] == 204
         points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
         solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
-        body = {'ticket': challenge['ticket'], 'points': [{'x': 65535, 'y': 65535}], 'solution': solution, 'browser_signals': {'webdriver': False, 'languages': 2}}
+        body = {'ticket': challenge['ticket'], 'points': [{'x': 65535, 'y': 65535}], 'solution': solution, 'browser_signals': signals}
         status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
         assert status == 403
         body['points'] = points

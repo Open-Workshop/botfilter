@@ -31,7 +31,7 @@ use crate::{
     browser_check::{self, Submission},
     config::{EnforcementMode, NodeMode},
     crawler::{CrawlerIdentity, MAX_ENGINE_LEN},
-    policy::{Action, CrawlerStatus, Decision},
+    policy::{Action, BrowserCheckSignals, CrawlerStatus, Decision},
     replay,
     runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
@@ -503,24 +503,22 @@ fn issue_challenge(
     let Some(flow) = flow else {
         return denied(request);
     };
-    if flow.browser_check.is_some()
+    if flow.browser_check.requires_precheck
         && !browser_result(request, runtime, user_agent, now)
             .is_some_and(|result| result.id == flow.id)
     {
         return denied(request);
     }
     let signals = header(request, "x-botfilter-signals")
-        .and_then(|value| serde_json::from_str::<BrowserSignals>(value).ok());
+        .and_then(|value| serde_json::from_str::<BrowserCheckSignals>(value).ok());
     let Some(signals) = signals else {
         return denied(request);
     };
-    let Ok(decision) =
-        runtime.evaluate_browser_signals(user_agent, signals.webdriver, signals.languages)
-    else {
+    let Ok(decision) = runtime.evaluate_browser_check(user_agent, &flow, &signals) else {
         return HTTPStatus::SERVICE_UNAVAILABLE.into();
     };
     let issue_key = format!("issue:{}", flow.id);
-    if decision.action != Action::Allow {
+    if !decision.accepts_browser_check() {
         consume_once(worker, &issue_key, now);
         record_funnel(
             worker,
@@ -660,7 +658,7 @@ fn handle(request: &mut http::Request) -> Status {
                 if grant
                     .flow
                     .as_ref()
-                    .is_some_and(|flow| flow.browser_check.is_some())
+                    .is_some_and(|flow| flow.browser_check.requires_precheck)
                 {
                     if cookie.as_deref().is_some_and(|session| {
                         runtime.verifier().valid_session(session, &user_agent, now)
@@ -795,14 +793,14 @@ fn handle(request: &mut http::Request) -> Status {
             };
             runtime.evaluate_policy(&incoming)
         };
-        let mut check_flow = None;
+        let mut flow = None;
         if runtime.config().enforcement_mode == EnforcementMode::Enforce {
             if let Ok(decision) = &mut decision {
                 if decision.policy_evaluated && decision.action != Action::Deny {
                     if let Some(result) = browser_result(request, runtime, &user_agent, now)
                         .filter(|flow| flow.origin_host == host)
                     {
-                        check_flow = Some(result);
+                        flow = Some(result);
                         decision.action = Action::Challenge;
                         decision.reason = "browser_check_escalated".into();
                     }
@@ -836,21 +834,28 @@ fn handle(request: &mut http::Request) -> Status {
         }
         match decision {
             Ok(decision) => {
-                if decision.action == Action::Check {
-                    let Ok(context) = runtime.browser_check_context(ip, initial.direct) else {
+                if matches!(decision.action, Action::Check | Action::Challenge)
+                    && flow.is_none()
+                    && method != "HEAD"
+                {
+                    let Ok(context) = runtime.browser_check_context(
+                        ip,
+                        initial.direct,
+                        decision.action == Action::Check,
+                    ) else {
                         return HTTPStatus::SERVICE_UNAVAILABLE.into();
                     };
-                    let Ok(mut flow) = runtime.verifier().new_flow(
+                    let Ok(created) = runtime.verifier().new_flow(
                         &decision.reason,
                         host,
                         &method,
                         &user_agent,
                         now,
+                        context,
                     ) else {
                         return HTTPStatus::SERVICE_UNAVAILABLE.into();
                     };
-                    flow.browser_check = Some(context);
-                    check_flow = Some(flow);
+                    flow = Some(created);
                 }
                 match decision.action {
                     Action::Allow => {
@@ -877,16 +882,6 @@ fn handle(request: &mut http::Request) -> Status {
                             && (method == "GET" || method == "HEAD") =>
                     {
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                        let flow = check_flow.or_else(|| {
-                            if method == "HEAD" {
-                                None
-                            } else {
-                                runtime
-                                    .verifier()
-                                    .new_flow(&decision.reason, host, &method, &user_agent, now)
-                                    .ok()
-                            }
-                        });
                         if decision.action == Action::Challenge {
                             if let Some(flow) = &flow {
                                 record_funnel(worker, "botfilter.challenge_offered", flow, None);
@@ -909,12 +904,6 @@ fn handle(request: &mut http::Request) -> Status {
                         // request. Give an integrating client a validation URL and let it
                         // explicitly repeat the original request once the session exists.
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                        let flow = check_flow.or_else(|| {
-                            runtime
-                                .verifier()
-                                .new_flow(&decision.reason, host, &method, &user_agent, now)
-                                .ok()
-                        });
                         if decision.action == Action::Challenge {
                             if let Some(flow) = &flow {
                                 record_funnel(worker, "botfilter.challenge_offered", flow, None);
@@ -937,22 +926,12 @@ fn handle(request: &mut http::Request) -> Status {
                         )
                     }
                     Action::Check => {
-                        let Some(flow) = check_flow else {
+                        let Some(flow) = flow else {
                             return HTTPStatus::SERVICE_UNAVAILABLE.into();
                         };
                         browser_page(request, worker, host, &flow, HTTPStatus::FORBIDDEN)
                     }
                     Action::Challenge => {
-                        let flow = check_flow.or_else(|| {
-                            if method == "HEAD" {
-                                None
-                            } else {
-                                runtime
-                                    .verifier()
-                                    .new_flow(&decision.reason, host, &method, &user_agent, now)
-                                    .ok()
-                            }
-                        });
                         if let Some(flow) = &flow {
                             record_funnel(worker, "botfilter.challenge_offered", flow, None);
                         }
@@ -998,14 +977,7 @@ struct VerifyBody {
     ticket: String,
     points: Vec<caprs::Point>,
     solution: altcha::Solution,
-    browser_signals: Option<BrowserSignals>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BrowserSignals {
-    webdriver: bool,
-    languages: u32,
+    browser_signals: BrowserCheckSignals,
 }
 
 struct VerifyJob {
@@ -1016,7 +988,7 @@ struct VerifyJob {
     cookie_name: String,
     cookie_domain: String,
     result: Option<String>,
-    flow: Option<FlowContext>,
+    flow: FlowContext,
 }
 
 fn begin_verification(request: &mut http::Request, maximum: usize) -> Status {
@@ -1097,7 +1069,7 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
                 replay::Result::Reused => return denied(request),
                 replay::Result::Full => return HTTPStatus::SERVICE_UNAVAILABLE.into(),
             }
-            if !matches!(decision.action, Action::Allow | Action::Challenge) {
+            if !decision.accepts_browser_check() {
                 record_funnel(
                     worker,
                     "botfilter.browser_check_denied",
@@ -1212,53 +1184,49 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
             return false;
         };
         let Ok(body) = serde_json::from_slice::<VerifyBody>(&bytes) else {
-            return false;
-        };
-        // Reject new automation evidence before spending a CAPTCHA verification worker.
-        let Some(signals) = &body.browser_signals else {
             denied(request);
             return true;
         };
-        let Ok(decision) = worker.runtime.evaluate_browser_signals(
-            &user_agent,
-            signals.webdriver,
-            signals.languages,
-        ) else {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let verifier = worker.runtime.verifier();
+        let Ok(Some(flow)) = verifier.ticket_flow(&body.ticket, &user_agent, now) else {
+            denied(request);
+            return true;
+        };
+        // Re-evaluate fresh signals in the original context before scheduling CAPTCHA work.
+        let Ok(decision) =
+            worker
+                .runtime
+                .evaluate_browser_check(&user_agent, &flow, &body.browser_signals)
+        else {
             return false;
         };
-        if decision.action != Action::Allow {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |time| time.as_secs());
-            if let Ok(Some(flow)) =
-                worker
-                    .runtime
-                    .verifier()
-                    .ticket_flow(&body.ticket, &user_agent, now)
-            {
-                consume_once(worker, &body.ticket, now);
-                record_funnel(
-                    worker,
-                    "botfilter.challenge_denied",
-                    &flow,
-                    Some(&decision.reason),
-                );
-            }
+        if !decision.accepts_browser_check() {
+            consume_once(worker, &body.ticket, now);
+            record_funnel(
+                worker,
+                "botfilter.challenge_denied",
+                &flow,
+                Some(&decision.reason),
+            );
             denied(request);
             return true;
         }
         if body.points.is_empty() || body.points.len() > 16 {
-            return false;
+            denied(request);
+            return true;
         }
         let job = Box::new(VerifyJob {
             request: raw,
-            verifier: worker.runtime.verifier(),
+            verifier,
             body,
             user_agent,
             cookie_name: worker.runtime.config().cookie_name.clone(),
             cookie_domain: worker.runtime.config().cookie_domain.clone(),
             result: None,
-            flow: None,
+            flow,
         });
         let task = unsafe { ngx_thread_task_alloc((*raw).pool, 0) };
         if task.is_null() {
@@ -1288,14 +1256,8 @@ unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs());
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let flow = job
-            .verifier
-            .ticket_flow(&job.body.ticket, &job.user_agent, now)
-            .ok()
-            .flatten();
-        let session = job
-            .verifier
+    job.result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.verifier
             .verify(
                 &job.body.ticket,
                 &job.user_agent,
@@ -1303,19 +1265,22 @@ unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) 
                 &job.body.solution,
                 now,
             )
-            .ok();
-        (flow, session)
+            .ok()
     }))
-    .ok();
-    if let Some((flow, session)) = result {
-        job.flow = flow;
-        job.result = session;
-    }
+    .ok()
+    .flatten();
 }
 
 unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
     let job = unsafe { Box::from_raw((*event).data.cast::<VerifyJob>()) };
     let raw = job.request;
+    let record = |event, detail| {
+        WORKER.with(|worker| {
+            if let Some(worker) = worker.borrow().as_ref() {
+                record_funnel(worker, event, &job.flow, detail);
+            }
+        });
+    };
     unsafe {
         let main = (*raw).main;
         (*main).set_blocked((*main).blocked().saturating_sub(1));
@@ -1344,18 +1309,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
         match result {
             replay::Result::Accepted => {}
             replay::Result::Reused => {
-                if let Some(flow) = &job.flow {
-                    WORKER.with(|worker| {
-                        if let Some(worker) = worker.borrow().as_ref() {
-                            record_funnel(
-                                worker,
-                                "botfilter.challenge_failed",
-                                flow,
-                                Some("reused_ticket"),
-                            );
-                        }
-                    });
-                }
+                record("botfilter.challenge_failed", Some("reused_ticket"));
                 respond(
                     request,
                     HTTPStatus::FORBIDDEN,
@@ -1365,18 +1319,10 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
                 return;
             }
             replay::Result::Full => {
-                if let Some(flow) = &job.flow {
-                    WORKER.with(|worker| {
-                        if let Some(worker) = worker.borrow().as_ref() {
-                            record_funnel(
-                                worker,
-                                "botfilter.challenge_unavailable",
-                                flow,
-                                Some("replay_ledger_full"),
-                            );
-                        }
-                    });
-                }
+                record(
+                    "botfilter.challenge_unavailable",
+                    Some("replay_ledger_full"),
+                );
                 respond(
                     request,
                     HTTPStatus::SERVICE_UNAVAILABLE,
@@ -1387,30 +1333,16 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
             }
         }
         if !set_session_cookie(request, &job.cookie_name, &job.cookie_domain, session) {
-            if let Some(flow) = &job.flow {
-                WORKER.with(|worker| {
-                    if let Some(worker) = worker.borrow().as_ref() {
-                        record_funnel(
-                            worker,
-                            "botfilter.challenge_unavailable",
-                            flow,
-                            Some("session_header_error"),
-                        );
-                    }
-                });
-            }
+            record(
+                "botfilter.challenge_unavailable",
+                Some("session_header_error"),
+            );
             unsafe {
                 ngx_http_finalize_request(raw, Status::NGX_ERROR.into());
             }
             return;
         }
-        if let Some(flow) = &job.flow {
-            WORKER.with(|worker| {
-                if let Some(worker) = worker.borrow().as_ref() {
-                    record_funnel(worker, "botfilter.challenge_passed", flow, None);
-                }
-            });
-        }
+        record("botfilter.challenge_passed", None);
         respond(
             request,
             HTTPStatus::OK,
@@ -1418,18 +1350,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
             br#"{"ok":true}"#,
         );
     } else {
-        if let Some(flow) = &job.flow {
-            WORKER.with(|worker| {
-                if let Some(worker) = worker.borrow().as_ref() {
-                    record_funnel(
-                        worker,
-                        "botfilter.challenge_failed",
-                        flow,
-                        Some("verification_rejected"),
-                    );
-                }
-            });
-        }
+        record("botfilter.challenge_failed", Some("verification_rejected"));
         respond(
             request,
             HTTPStatus::FORBIDDEN,

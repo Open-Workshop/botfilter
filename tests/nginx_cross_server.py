@@ -145,7 +145,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             page = response.read().decode()
             assert "Проверяем браузер" in page
         browser_ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', page).group(1)
-        payload = json.dumps({"ticket": browser_ticket, "signals": {"webdriver": False, "languages": 2, "screen_width": 1600, "screen_height": 1600}}).encode()
+        unusual_screen = {"webdriver": False, "languages": 2, "screen_width": 1600, "screen_height": 1600}
+        payload = json.dumps({"ticket": browser_ticket, "signals": unusual_screen}).encode()
         with open_url(issuer + '/__botfilter/browser-check', data=payload, headers={'Content-Type': 'application/json'}) as response:
             check_cookie = response.headers['Set-Cookie'].split(';', 1)[0]
             assert check_cookie.startswith('botfilter_check=')
@@ -167,7 +168,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert "Проверим, что вы человек" in response.read().decode()
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
-        signals = {'X-Botfilter-Signals': json.dumps({'webdriver': False, 'languages': 2})}
+        signals = {'X-Botfilter-Signals': json.dumps(unusual_screen)}
         try:
             open_url(challenge_url, headers=signals.copy())
             raise AssertionError("automatic flow issued a CAPTCHA without escalation")
@@ -186,7 +187,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         assert challenge["return_to"] == storage + "/mod/2?download=1"
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
         solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
-        payload = json.dumps({"ticket": challenge["ticket"], "points": points, "solution": solution, "browser_signals": {"webdriver": False, "languages": 2}}).encode()
+        payload = json.dumps({"ticket": challenge["ticket"], "points": points, "solution": solution, "browser_signals": unusual_screen}).encode()
         with open_url(issuer + "/__botfilter/verify", data=payload, headers={"Content-Type": "application/json"}) as response:
             assert json.load(response)["ok"]
             cookie = response.headers["Set-Cookie"]

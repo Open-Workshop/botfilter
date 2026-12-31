@@ -36,6 +36,14 @@ pub struct Decision {
     pub policy_evaluated: bool,
 }
 
+impl Decision {
+    /// A CAPTCHA already in progress satisfies the challenge requirement once solved.
+    /// Neither a denial nor a recursive check can advance the flow.
+    pub fn accepts_browser_check(&self) -> bool {
+        matches!(self.action, Action::Allow | Action::Challenge)
+    }
+}
+
 pub fn crawler_decision(status: CrawlerStatus) -> Option<Decision> {
     match status {
         CrawlerStatus::Verified => Some(decision(Action::Allow, "crawler_verified")),
@@ -188,21 +196,6 @@ impl Policy {
             request.website && !self.is_api_path(request.path),
         ))?;
         Self::parse_decision(result)
-    }
-
-    pub fn decide_browser(
-        &self,
-        user_agent: &str,
-        webdriver: bool,
-        languages: u32,
-    ) -> mlua::Result<Decision> {
-        self.ticks.set(0);
-        let input = self.lua.create_table()?;
-        input.set("stage", "verification")?;
-        input.set("user_agent", user_agent)?;
-        input.set("webdriver", webdriver)?;
-        input.set("languages", languages)?;
-        self.call(input)
     }
 
     pub fn decide_browser_check(
@@ -476,17 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn lua_can_evaluate_browser_signals_after_challenge() {
-        let script = "return function(r) if r.stage == 'verification' and r.webdriver then return {action='deny', reason='automation'} end return {action='allow', reason='ok'} end";
-        let policy = Policy::new(script, 2_000_000, 50_000, vec!["/api".into()]).unwrap();
-        assert_eq!(
-            policy.decide_browser("browser", true, 2).unwrap().action,
-            Action::Deny
-        );
-        assert_eq!(
-            policy.decide_browser("browser", false, 2).unwrap().action,
-            Action::Allow
-        );
+    fn browser_decisions_cannot_restart_a_check() {
+        assert!(decision(Action::Allow, "ok").accepts_browser_check());
+        assert!(decision(Action::Challenge, "risk").accepts_browser_check());
+        assert!(!decision(Action::Check, "repeat").accepts_browser_check());
+        assert!(!decision(Action::Deny, "automation").accepts_browser_check());
     }
 
     #[test]
@@ -532,6 +519,7 @@ mod tests {
         req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
         assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
         let context = BrowserCheckContext {
+            requires_precheck: true,
             country: Some("CN".into()),
             asn: None,
             direct: true,
@@ -566,13 +554,6 @@ mod tests {
                 .action,
             Action::Deny
         );
-        assert_eq!(
-            policy
-                .decide_browser(req.user_agent, true, 2)
-                .unwrap()
-                .action,
-            Action::Deny
-        );
     }
 
     #[test]
@@ -585,6 +566,7 @@ mod tests {
         )
         .unwrap();
         let context = BrowserCheckContext {
+            requires_precheck: true,
             country: Some("SG".into()),
             asn: None,
             direct: true,
@@ -656,11 +638,6 @@ mod tests {
             assert_eq!(check(h, w, false).action, Action::Challenge, "{h}x{w}");
             assert_eq!(check(w, h, true).action, Action::Deny);
         }
-        // CAPTCHA verification must not run the screen-size check again.
-        assert_eq!(
-            policy.decide_browser("browser", false, 2).unwrap().action,
-            Action::Allow
-        );
     }
 
     #[test]

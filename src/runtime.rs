@@ -334,9 +334,11 @@ impl Runtime {
         &self,
         ip: IpAddr,
         direct: bool,
+        requires_precheck: bool,
     ) -> anyhow::Result<BrowserCheckContext> {
         let geo = self.geo.lookup(ip)?;
         Ok(BrowserCheckContext {
+            requires_precheck,
             country: geo.country.map(str::to_owned),
             asn: geo.asn,
             direct,
@@ -349,12 +351,8 @@ impl Runtime {
         flow: &FlowContext,
         signals: &BrowserCheckSignals,
     ) -> anyhow::Result<Decision> {
-        let context = flow
-            .browser_check
-            .as_ref()
-            .context("missing browser check context")?;
         self.policy
-            .decide_browser_check(user_agent, context, signals)
+            .decide_browser_check(user_agent, &flow.browser_check, signals)
             .map_err(|error| anyhow::anyhow!("Lua browser check policy: {error}"))
     }
 
@@ -423,17 +421,6 @@ impl Runtime {
 
     pub fn verifier(&self) -> Arc<Tokens> {
         self.tokens.clone()
-    }
-
-    pub fn evaluate_browser_signals(
-        &self,
-        user_agent: &str,
-        webdriver: bool,
-        languages: u32,
-    ) -> anyhow::Result<Decision> {
-        self.policy
-            .decide_browser(user_agent, webdriver, languages)
-            .map_err(|error| anyhow::anyhow!("Lua browser policy: {error}"))
     }
 
     pub fn challenge(

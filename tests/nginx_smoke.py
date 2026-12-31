@@ -188,8 +188,11 @@ http {{
             page = forbidden(urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": ua}))
             return re.search(r'data-flow="([A-Za-z0-9_-]+)"', page).group(1)
 
-        def issue(flow, webdriver=False):
-            signals = json.dumps({"webdriver": webdriver, "languages": 2})
+        normal = {"webdriver": False, "languages": 2, "screen_width": 1920, "screen_height": 1080}
+        incomplete = {"webdriver": False, "languages": 2}
+
+        def issue(flow, webdriver=False, *, browser=normal):
+            signals = json.dumps({**browser, "webdriver": webdriver})
             return urllib.request.Request(base + "/__botfilter/challenge", headers={
                 "User-Agent": ua, "X-Botfilter-Flow": flow, "X-Botfilter-Signals": signals})
 
@@ -198,6 +201,7 @@ http {{
             for _ in range(100):
                 try:
                     with urllib.request.urlopen(request, timeout=2) as response:
+                        assert "Set-Cookie" not in response.headers
                         return json.load(response)
                 except urllib.error.HTTPError as error:
                     if error.code != 503: raise
@@ -208,15 +212,21 @@ http {{
         assert json.loads(forbidden(issue(denied_flow, True))) == {"error": "denied"}
         assert json.loads(forbidden(issue(denied_flow))) == {"error": "denied"}
         forbidden(issue(""))
+        forbidden(issue(new_flow(), browser=incomplete))
         forbidden(urllib.request.Request(base + "/__botfilter/challenge", headers={
             "User-Agent": ua, "X-Botfilter-Flow": new_flow()}))
         challenge = get_task()
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
         solution = json.loads(subprocess.check_output(["node", str(root / "web/test-solve.mjs")], input=json.dumps(challenge["altcha"]).encode()))
-        def verify(clicks, webdriver=False):
-            payload = json.dumps({"ticket": challenge["ticket"], "points": clicks, "solution": solution, "browser_signals": {"webdriver": webdriver, "languages": 2}}).encode()
+        def verify(clicks, webdriver=False, *, browser=normal):
+            payload = json.dumps({"ticket": challenge["ticket"], "points": clicks, "solution": solution, "browser_signals": {**browser, "webdriver": webdriver}}).encode()
             request = urllib.request.Request(base + "/__botfilter/verify", data=payload, headers={"User-Agent": ua, "Content-Type": "application/json"})
             return urllib.request.urlopen(request, timeout=5)
+        try:
+            verify(points, browser=incomplete)
+            raise AssertionError("CAPTCHA accepted incomplete browser signals")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403 and "Set-Cookie" not in error.headers
         try:
             verify([{"x": -1, "y": -1}])
             raise AssertionError("incorrect CAPTCHA was accepted")

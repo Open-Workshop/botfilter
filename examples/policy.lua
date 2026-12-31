@@ -124,9 +124,6 @@ return function(request)
         end
         return { action = "allow", reason = "browser_check_signals" }
     end
-    if request.stage == "verification" then
-        return { action = "allow", reason = "verification_signals" }
-    end
     local score = 0
     local reasons = {}
     local function add(points, reason)

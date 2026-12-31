@@ -43,12 +43,13 @@ pub struct FlowContext {
     pub origin_method: String,
     pub issued: u64,
     user_agent: [u8; 32],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_check: Option<BrowserCheckContext>,
+    pub browser_check: BrowserCheckContext,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct BrowserCheckContext {
+    /// Only flows started on the standalone page must present a browser result.
+    pub requires_precheck: bool,
     pub country: Option<String>,
     pub asn: Option<u32>,
     pub direct: bool,
@@ -220,6 +221,7 @@ impl Tokens {
         method: &str,
         user_agent: &str,
         now: u64,
+        browser_check: BrowserCheckContext,
     ) -> anyhow::Result<FlowContext> {
         ensure!(
             !reason.is_empty() && reason.len() <= 128 && reason.is_ascii(),
@@ -246,7 +248,7 @@ impl Tokens {
             origin_method: method.into(),
             issued: now,
             user_agent: hash_ua(user_agent),
-            browser_check: None,
+            browser_check,
         })
     }
 
@@ -274,7 +276,7 @@ impl Tokens {
         flow: &FlowContext,
         issuer_host: &str,
     ) -> anyhow::Result<String> {
-        ensure!(flow.browser_check.is_some(), "not a browser check");
+        ensure!(flow.browser_check.requires_precheck, "not a browser check");
         let aad = [BROWSER_CHECK_AAD, self.challenge_instance.as_slice()].concat();
         self.seal(
             &BrowserTicket {
@@ -303,7 +305,7 @@ impl Tokens {
         flow: &FlowContext,
         signals: &crate::policy::BrowserCheckSignals,
     ) -> anyhow::Result<String> {
-        ensure!(flow.browser_check.is_some(), "not a browser check");
+        ensure!(flow.browser_check.requires_precheck, "not a browser check");
         self.seal(
             &BrowserResult {
                 flow: flow.clone(),
@@ -330,7 +332,7 @@ impl Tokens {
         now: u64,
     ) -> anyhow::Result<FlowContext> {
         check_time(flow.issued, now, self.challenge_ttl)?;
-        ensure!(flow.browser_check.is_some(), "not a browser check");
+        ensure!(flow.browser_check.requires_precheck, "not a browser check");
         ensure!(
             bool::from(flow.user_agent.ct_eq(&hash_ua(user_agent))),
             "user agent mismatch"
@@ -502,7 +504,14 @@ mod tests {
             .unwrap()
             .as_secs();
         let flow = tokens
-            .new_flow("risk", "example.test", "GET", "browser", now)
+            .new_flow(
+                "risk",
+                "example.test",
+                "GET",
+                "browser",
+                now,
+                BrowserCheckContext::default(),
+            )
             .unwrap();
         let encoded_flow = tokens.seal_flow(&flow).unwrap();
         assert_eq!(
@@ -565,7 +574,14 @@ mod tests {
     fn redirect_is_bound_to_agent_expiry_and_allowed_origin() {
         let tokens = Tokens::new(&[8; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
         let flow = tokens
-            .new_flow("country_cn", "storage.example.test", "GET", "browser", 100)
+            .new_flow(
+                "country_cn",
+                "storage.example.test",
+                "GET",
+                "browser",
+                100,
+                BrowserCheckContext::default(),
+            )
             .unwrap();
         let ticket = tokens
             .redirect_ticket(
@@ -620,13 +636,22 @@ mod tests {
     fn browser_check_cookies_and_tickets_have_separate_purposes() {
         let tokens = Tokens::new(&[8; 32], 60, 300, 1, "0".into(), [1; 32]).unwrap();
         let mut flow = tokens
-            .new_flow("risk", "site.test", "GET", "browser", 100)
+            .new_flow(
+                "risk",
+                "site.test",
+                "GET",
+                "browser",
+                100,
+                BrowserCheckContext::default(),
+            )
             .unwrap();
-        flow.browser_check = Some(BrowserCheckContext {
+        assert!(tokens.seal_browser_check(&flow, "issuer.test").is_err());
+        flow.browser_check = BrowserCheckContext {
+            requires_precheck: true,
             country: Some("CN".into()),
             asn: None,
             direct: true,
-        });
+        };
         let ticket = tokens.seal_browser_check(&flow, "issuer.test").unwrap();
         assert_eq!(
             tokens

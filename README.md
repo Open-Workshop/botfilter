@@ -30,7 +30,7 @@ Lua может вернуть `check` для GET-запроса, котором�
 на исходный validator через уже существующий проверенный адрес возврата.
 
 Шаблон и скрипты располагаются рядом с приложением. `browser_check_script`
-указывает на редактируемый исходный JavaScript. При загрузке конфигурации master
+указывает на собранный файл `web/browser-check.js`. При загрузке конфигурации master
 однократно запускает `browser_check_node` с `browser_check_obfuscator`, передаёт
 исходник через stdin и сохраняет полученный код из stdout в памяти. Воркеры
 наследуют готовый код, шаблоны, исходник Lua и базы GeoIP через fork. Изменения
@@ -43,7 +43,7 @@ Lua может вернуть `check` для GET-запроса, котором�
 Статистика автоматического этапа доступна в `botfilter.browser_check_offered`,
 `botfilter.browser_check_passed`, `botfilter.browser_check_escalated` и `botfilter.browser_check_denied`.
 
-На этапе `browser_check` политика сверяет пару `screen.width` и `screen.height` в [CSS-пикселях](https://developer.mozilla.org/en-US/docs/Web/API/Screen/width) в обеих ориентациях. Неизвестный, нулевой или квадратный размер ведёт к CAPTCHA. Причина `unrecognized_screen_size` записывается в `outcome_detail` события `botfilter.browser_check_escalated`. Признак автоматизации по-прежнему даёт отказ до этой проверки. При решении CAPTCHA размер повторно не оценивается.
+На этапе `browser_check` политика сверяет пару `screen.width` и `screen.height` в [CSS-пикселях](https://developer.mozilla.org/en-US/docs/Web/API/Screen/width) в обеих ориентациях. Неизвестный, нулевой или квадратный размер ведёт к CAPTCHA. Причина `unrecognized_screen_size` записывается в `outcome_detail` события `botfilter.browser_check_escalated`. Признак автоматизации по-прежнему даёт отказ до этой проверки. На странице CAPTCHA тот же модуль заново собирает признаки перед запросом задания и при отправке ответа. Оба раза сервер вызывает тот же этап `browser_check` с контекстом исходного запроса. Решения `allow` и `challenge` позволяют продолжить обязательную CAPTCHA. Сессию выдаём только после правильного решения. Повторный `challenge` не запускает ещё одну проверку. При `deny` сервер возвращает 403, даже если ответ правильный.
 
 Список в `examples/policy.lua` собирается при загрузке политики. Ключ в таблицах — короткая сторона, значения — соответствующие длинные стороны. В `panels` добавляются физические разрешения (включая [сверхширокие мониторы](https://www.samsung.com/us/monitors/monitor-buying-guide/how-to-select-by-resolution/)), в `scales` — коэффициенты масштабирования в процентах, включая [системные масштабы Windows](https://learn.microsoft.com/en-us/windows/win32/api/shtypes/ne-shtypes-device_scale_factor). Для каждой стороны результат округляется до ближайшего целого. Таблица `logical` дополняет их готовыми размерами телефонов, планшетов, складных устройств и рабочих столов с нестандартным масштабом, в том числе по агрегатам Rybbit. Новые пары добавляются вручную.
 
@@ -140,7 +140,7 @@ proxy_set_header X-Crawler-Engine $botfilter_crawler_engine;
 
 `cargo test --all-targets` проверяет самостоятельное ядро и тестовые программы; `cargo test --lib --features nginx-vendored` проверяет ядро с подключённой зависимостью Nginx. Сам модуль проверяется только внутри Nginx описанными ниже интеграционными тестами: символы Nginx доступны загруженному модулю, но отсутствуют при обычном запуске вспомогательной программы. Поэтому комбинация `cargo test --all-targets --features nginx-vendored` не поддерживается для этих самостоятельных программ.
 
-Для пересборки браузерного скрипта выполните `npm ci` и `npm run build` в каталоге `web`. Проверка совместимости браузерного решения ALTCHA с сервером: `cargo test --test altcha_browser -- --ignored`. В `assets/ALTCHA-LICENSE.txt` приведена лицензия включённого в скрипт ALTCHA JS.
+Исходники страниц `web/check-page.js` и `web/challenge.js` используют общий модуль `web/browser-signals.js`. Для пересборки `web/browser-check.js` и `assets/challenge.js` выполните `npm ci` и `npm run build` в каталоге `web`. Проверка совместимости браузерного решения ALTCHA с сервером: `cargo test --test altcha_browser -- --ignored`. В `assets/ALTCHA-LICENSE.txt` приведена лицензия включённого в скрипт ALTCHA JS.
 
 Для локальной проверки с Nginx соберите модуль и тестовый помощник (`cargo build --features nginx-vendored` и `cargo build --example test_ticket_points`), затем запустите `tests/nginx_smoke.py`, указав в переменных `BOTFILTER_NGINX`, `BOTFILTER_MODULE`, `BOTFILTER_TEST_HELPER` пути к соответствующим исполняемым файлам. `BOTFILTER_TEST_MASTER=1` включает проверку с двумя рабочими процессами. Скрипту также необходимы Node и установленные зависимости из `web`.
 

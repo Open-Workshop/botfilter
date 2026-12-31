@@ -1,3 +1,4 @@
+import { browserSignals } from './browser-signals.js';
 import { solve } from './altcha.js';
 
 const script = document.currentScript;
@@ -18,10 +19,6 @@ let returnTo;
 
 function show(message) { status.textContent = message; }
 function update() { button.disabled = !ticket || !solution || choices.length === 0; }
-
-function browserSignals() {
-  return { webdriver: navigator.webdriver === true, languages: navigator.languages?.length || 0 };
-}
 
 function denied() {
   ticket = undefined;
