@@ -35,7 +35,9 @@ use crate::{
     replay,
     runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
-    token::{BACKGROUND_SECONDS, BackgroundCheck, BackgroundState, FlowContext, Tokens},
+    token::{
+        BACKGROUND_SECONDS, BackgroundCheck, BackgroundState, BrowserGate, FlowContext, Tokens,
+    },
 };
 
 mod background;
@@ -556,7 +558,7 @@ fn issue_challenge(
         Ok(None) => None,
         Err(_) => return HTTPStatus::BAD_REQUEST.into(),
     };
-    if flow.browser_check.requires_precheck
+    if flow.browser_check.gate != BrowserGate::None
         && !browser_result(request, runtime, user_agent, now)
             .is_some_and(|result| result.id == flow.id)
     {
@@ -710,7 +712,7 @@ fn handle(request: &mut http::Request) -> Status {
                 if grant
                     .flow
                     .as_ref()
-                    .is_some_and(|flow| flow.browser_check.requires_precheck)
+                    .is_some_and(|flow| flow.browser_check.gate != BrowserGate::None)
                 {
                     if cookie.as_deref().is_some_and(|session| {
                         runtime.verifier().valid_session(session, &user_agent, now)
@@ -846,15 +848,17 @@ fn handle(request: &mut http::Request) -> Status {
             runtime.evaluate_policy(&incoming)
         };
         let mut flow = None;
+        let mut already_checked = false;
         if runtime.config().enforcement_mode == EnforcementMode::Enforce
             && let Ok(decision) = &mut decision
-            && decision.policy_evaluated
+            && (decision.policy_evaluated || decision.action == Action::Challenge)
             && decision.action != Action::Deny
         {
             if let Some(result) = browser_result(request, runtime, &user_agent, now)
                 .filter(|flow| flow.origin_host == host)
             {
                 flow = Some(result);
+                already_checked = true;
                 decision.action = Action::Challenge;
                 decision.reason = "browser_check_escalated".into();
             }
@@ -864,14 +868,39 @@ fn handle(request: &mut http::Request) -> Status {
                     .open_background(value, &user_agent, now)
                     .ok()
             }) {
-                background::enforce(worker, &check, decision, now);
+                already_checked |= background::enforce(worker, &check, decision, now);
             }
         }
+        // The policy decides *whether* access requires CAPTCHA. The request
+        // destination only decides how to present the refusal.
+        let mut gate = BrowserGate::None;
+        let mut compact = false;
         if let Ok(decision) = &mut decision
-            && decision.action == Action::Check
-            && method != "GET"
+            && decision.action != Action::Allow
         {
-            decision.action = Action::Challenge;
+            let navigation = method == "GET"
+                && request.is_main()
+                && runtime.interactive_path(host, &path)
+                && header(request, "sec-fetch-dest")
+                    .is_none_or(|dest| matches!(dest, "document" | "iframe" | "frame"))
+                && header(request, "sec-fetch-mode").is_none_or(|mode| mode == "navigate");
+            let validation_link = runtime.config().node_mode == NodeMode::Validator
+                && !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+                && decision.action != Action::Deny;
+            if !navigation && !validation_link {
+                compact = true;
+                decision.action = Action::Deny;
+            } else if decision.action == Action::Check && navigation {
+                gate = BrowserGate::Automatic;
+            } else if decision.action != Action::Deny {
+                decision.action = Action::Challenge;
+                if !already_checked {
+                    gate = BrowserGate::BeforeCaptcha;
+                    if navigation {
+                        decision.action = Action::Check;
+                    }
+                }
+            }
         }
         if let Some(observation) = &worker.observation {
             observation.record(Observation::new(
@@ -893,17 +922,17 @@ fn handle(request: &mut http::Request) -> Status {
         if runtime.config().enforcement_mode == EnforcementMode::Observe {
             return Status::NGX_DECLINED;
         }
+        if compact {
+            return denied(request);
+        }
         match decision {
             Ok(decision) => {
                 if matches!(decision.action, Action::Check | Action::Challenge)
                     && flow.is_none()
                     && method != "HEAD"
                 {
-                    let Ok(context) = runtime.browser_check_context(
-                        ip,
-                        initial.direct,
-                        decision.action == Action::Check,
-                    ) else {
+                    let Ok(context) = runtime.browser_check_context(ip, initial.direct, gate)
+                    else {
                         return HTTPStatus::SERVICE_UNAVAILABLE.into();
                     };
                     let Ok(created) = runtime.verifier().new_flow(
@@ -934,8 +963,7 @@ fn handle(request: &mut http::Request) -> Status {
                         Status::NGX_DECLINED
                     }
                     Action::Check | Action::Challenge
-                        if runtime.config().node_mode == NodeMode::Validator
-                            && (method == "GET" || method == "HEAD") =>
+                        if runtime.config().node_mode == NodeMode::Validator && method == "GET" =>
                     {
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
                         if decision.action == Action::Challenge
@@ -960,11 +988,6 @@ fn handle(request: &mut http::Request) -> Status {
                         // request. Give an integrating client a validation URL and let it
                         // explicitly repeat the original request once the session exists.
                         let original_uri = request.unparsed_uri().to_str().unwrap_or("");
-                        if decision.action == Action::Challenge
-                            && let Some(flow) = &flow
-                        {
-                            record_funnel(worker, "botfilter.challenge_offered", flow, None);
-                        }
                         let Ok(location) =
                             runtime.redirect_location(original_uri, &user_agent, now, flow)
                         else {
@@ -1137,7 +1160,8 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
                 );
                 return denied(request);
             }
-            let allowed = decision.action == Action::Allow;
+            let mandatory = flow.browser_check.gate == BrowserGate::BeforeCaptcha;
+            let allowed = !mandatory && decision.action == Action::Allow;
             let result = if allowed {
                 runtime.session_after_browser_check(&ua, now)
             } else {
@@ -1169,7 +1193,11 @@ unsafe extern "C" fn browser_check_ready(raw: *mut ngx_http_request_t) {
                     "botfilter.browser_check_escalated"
                 },
                 &flow,
-                Some(&decision.reason),
+                Some(if mandatory {
+                    "mandatory_captcha"
+                } else {
+                    &decision.reason
+                }),
             );
             respond(
                 request,

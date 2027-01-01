@@ -110,7 +110,16 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
         with open_url(location) as response:
-            assert "Проверим, что вы человек" in response.read().decode()
+            assert "Проверяем браузер" in response.read().decode()
+        for path in ["/image.webp", "/static/asset", "/mod/1/download", "/api/item"]:
+            try:
+                open_url(storage + path, headers=suspicious)
+                raise AssertionError("resource was allowed")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403 and "Location" not in error.headers
+                assert error.read() == b'{"error":"denied"}'
+        with open_url(storage + "/mod/1", headers={"Sec-Fetch-Dest": "image"}) as response:
+            assert response.read() == b"ok"
         # A separate automatic flow can finish on the issuer and return directly.
         try:
             open_url(storage + "/mod/2?download=1", headers=suspicious)
@@ -163,7 +172,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert validation["challenge_url"].startswith(issuer + "/__botfilter/page?")
             assert error.headers["Cache-Control"] == "no-store"
         with open_url(validation["challenge_url"]) as response:
-            assert "Проверим, что вы человек" in response.read().decode()
+            assert "Проверяем браузер" in response.read().decode()
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
         signals = {'X-Botfilter-Signals': json.dumps(unusual_screen), 'X-Botfilter-Flow': context.group(1)}
@@ -197,7 +206,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             raise AssertionError("modified redirect token was accepted")
         except urllib.error.HTTPError as error: assert error.code == 403
         if browser_test:
-            script = subprocess.check_output(["wslpath", "-w", str(root / "web/test_browser.mjs")], text=True).strip()
+            script = subprocess.check_output(["wslpath", "-w", str(pathlib.Path(os.environ.get("BOTFILTER_BROWSER_SCRIPT", root / "web/test_browser.mjs")))], text=True).strip()
             subprocess.run([os.environ.get("BOTFILTER_WINDOWS_NODE", "/mnt/c/Program Files/nodejs/node.exe"), script, *[f"https://127.0.0.1:{port}" for port in ports]], check=True, timeout=60)
         def funnel_events(mode):
             result = []

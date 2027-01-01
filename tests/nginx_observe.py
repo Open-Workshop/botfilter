@@ -225,6 +225,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 for path, data, action, reason in cases:
                     clean_path = path.split("?", 1)[0]
                     matches = [event for event in observed if event.get("path") == clean_path]
+                    if action in ("challenge", "check") and (role != "validator" or data is None):
+                        action = "deny"  # API host cannot run an interactive check.
                     assert any(event.get("would_action") == action and event.get("actual_action") == "allow" and event.get("reason") == reason for event in matches), (path, matches)
                     assert all(isinstance(event.get("duration_ns"), int) and event["duration_ns"] > 0 for event in matches), matches
                     if data is not None:
@@ -256,7 +258,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     recorded = events(work / 'nginx.error.log')
                     if any(e.get('reason') == 'cors_preflight' for e in recorded) and any(e.get('reason') == 'declared_api_bot' for e in recorded): break
                     time.sleep(.05)
-                assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'challenge' and e.get('path') == '/challenge' for e in recorded)
+                assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'deny' and e.get('path') == '/challenge' for e in recorded)
                 assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'allow' and e.get('reason') == 'cors_preflight' for e in recorded)
                 assert any(e.get('mode') == 'enforce' and e.get('reason') == 'declared_api_bot' for e in recorded)
         finally:

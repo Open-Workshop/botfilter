@@ -17,7 +17,7 @@ async function check(engine, executablePath) {
   try {
     for (const [origin, path, endpoint] of [
       [issuer, '/mod/2', '/__botfilter/browser-check'],
-      [issuer, '/captcha-test', '/__botfilter/challenge'],
+      [issuer, '/captcha-test', '/__botfilter/browser-check'],
       [storage, '/mod/2', null],
     ]) {
       if (engine === firefox && !endpoint) continue;
@@ -32,10 +32,7 @@ async function check(engine, executablePath) {
       if (refusal) {
         const rejected = await refusal;
         assert.equal(rejected.status(), 403);
-        const request = rejected.request();
-        const signals = endpoint.endsWith('/browser-check')
-          ? request.postDataJSON().signals
-          : JSON.parse(request.headers()['x-botfilter-signals']);
+        const signals = rejected.request().postDataJSON().signals;
         assert.deepEqual(signals, await page.evaluate(() => ({
           webdriver: navigator.webdriver === true,
           languages: navigator.languages?.length || 0,

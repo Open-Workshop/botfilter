@@ -20,7 +20,7 @@ use crate::{
         Action, BrowserCheckSignals, CrawlerStatus, Decision, Policy, Request, crawler_decision,
         is_declared_api_bot,
     },
-    token::{BrowserCheckContext, FlowContext, RedirectGrant, Tokens},
+    token::{BrowserCheckContext, BrowserGate, FlowContext, RedirectGrant, Tokens},
 };
 
 pub struct Incoming<'a> {
@@ -350,15 +350,21 @@ impl Runtime {
             && !self.policy.is_api_path(path)
     }
 
+    /// The validator may hand an actual navigation to the issuer. Its API
+    /// prefixes, downloads and subresources never need a redirect.
+    pub fn interactive_path(&self, host: &str, path: &str) -> bool {
+        !self.config.is_api_host(host) && self.policy.page_path(path)
+    }
+
     pub fn browser_check_context(
         &self,
         ip: IpAddr,
         direct: bool,
-        requires_precheck: bool,
+        gate: BrowserGate,
     ) -> anyhow::Result<BrowserCheckContext> {
         let geo = self.geo.lookup(ip)?;
         Ok(BrowserCheckContext {
-            requires_precheck,
+            gate,
             country: geo.country.map(str::to_owned),
             asn: geo.asn,
             direct,

@@ -68,7 +68,7 @@ load_module "{module}";
 daemon off;
 master_process {"on" if master else "off"};
 worker_processes 2;
-error_log stderr notice;
+error_log "{temp}/test-nginx.log" notice;
 pid "{temp}/nginx.pid";
 thread_pool botfilter threads=2 max_queue=32;
 events {{ worker_connections 128; }}
@@ -136,10 +136,37 @@ http {{
             page = forbidden(urllib.request.Request(base + "/", headers=probe))
             assert f'lang="{tag}"' in page and heading in page, page
             assert len(page.encode()) <= 400 and "<script" not in page
+        normal = {"webdriver": False, "languages": 2, "screen_width": 1920, "screen_height": 1080}
+
+        def mandatory(path, headers):
+            first = forbidden(urllib.request.Request(base + path, headers=headers))
+            assert 'data-flow=' not in first and 'data-ticket=' in first
+            assert len(first.encode()) <= 12 * 1024
+            ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', first).group(1)
+            check = urllib.request.Request(base + "/__botfilter/browser-check",
+                data=json.dumps({"ticket": ticket, "signals": normal}).encode(),
+                headers={"Content-Type": "application/json", "User-Agent": headers["User-Agent"]})
+            with urllib.request.urlopen(check, timeout=3) as response:
+                cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+                assert cookie.startswith("botfilter_check=") and "HttpOnly" in response.headers["Set-Cookie"]
+            assert json.loads(forbidden(check)) == {"error": "denied"}
+            page = forbidden(urllib.request.Request(base + path, headers={**headers, "Cookie": cookie}))
+            assert "data-flow=" in page and "data-ticket=" not in page
+            return page, cookie
+
         probe = {"User-Agent": "ExampleAgent", "Accept-Language": "zh-CN", "Referer": "https://example.org/"}
-        page = forbidden(urllib.request.Request(base + "/", headers=probe))
+        page, _ = mandatory("/", probe)
         assert 'lang="zh-Hans"' in page and 'data-flow=' in page and '请完成验证' in page
         assert '{{' not in page and 'Open Workshop' not in page
+        # A regional check must not override a mandatory CAPTCHA.
+        mandatory("/mod/1", {"User-Agent": "ExampleAgent"})
+        for path in ["/assets/file", "/_app/bundle", "/font.woff2", "/api", "/api/catalog",
+                     "/mod/1/download", "/file.zip", "/robots.txt", "/healthz"]:
+            assert forbidden(urllib.request.Request(base + path, headers=probe)) == '{"error":"denied"}', path
+        for extra in [{"Sec-Fetch-Dest": "image"}, {"Sec-Fetch-Mode": "cors"}]:
+            assert forbidden(urllib.request.Request(base + "/mod/1", headers={**probe, **extra})) == '{"error":"denied"}'
+        assert forbidden(urllib.request.Request(base + "/mod/1", data=b"body", headers=probe)) == '{"error":"denied"}'
+        assert not forbidden(urllib.request.Request(base + "/mod/1", method="HEAD", headers=probe))
         for path in ["/", "/mod/2?build=123"]:
             page = forbidden(urllib.request.Request(base + path, headers=clean))
             assert "Checking your browser" in page and "data-ticket" in page
@@ -282,22 +309,25 @@ http {{
             assert error.code == 403
         for lang in ['ru','zh','en']:
             for headers in [probe, clean]:
-                html = forbidden(urllib.request.Request(base + "/", headers={**headers, "Accept-Language": lang}))
+                localized = {**headers, "Accept-Language": lang}
+                html = mandatory("/", localized)[0] if headers is probe else forbidden(urllib.request.Request(base + "/", headers=localized))
                 assert '<script data-base=' in html and '<script src=' not in html
                 assert len(html.encode()) <= 12 * 1024
                 print(lang, 'captcha' if 'data-flow' in html else 'browser', len(html.encode()))
         ua = "Firefox/140.0"
+        checks = {}
         def new_flow():
-            page = forbidden(urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": ua}))
-            return re.search(r'data-flow="([A-Za-z0-9_-]+)"', page).group(1)
+            page, cookie = mandatory("/mod/1", {**referred, "User-Agent": ua})
+            token = re.search(r'data-flow="([A-Za-z0-9_-]+)"', page).group(1)
+            checks[token] = cookie
+            return token
 
-        normal = {"webdriver": False, "languages": 2, "screen_width": 1920, "screen_height": 1080}
         incomplete = {"webdriver": False, "languages": 2}
 
         def issue(flow, webdriver=False, *, browser=normal):
             signals = json.dumps({**browser, "webdriver": webdriver})
             return urllib.request.Request(base + "/__botfilter/challenge", headers={
-                "User-Agent": ua, "X-Botfilter-Flow": flow, "X-Botfilter-Signals": signals})
+                "User-Agent": ua, "Cookie": checks.get(flow, ""), "X-Botfilter-Flow": flow, "X-Botfilter-Signals": signals})
 
         def get_task():
             request = issue(new_flow())
@@ -311,6 +341,13 @@ http {{
                     time.sleep(0.05)
             raise RuntimeError("CAPTCHA pool did not fill")
 
+        test_flow = new_flow()
+        without_cookie = issue(test_flow)
+        without_cookie.remove_header("Cookie")
+        assert json.loads(forbidden(without_cookie)) == {"error": "denied"}
+        wrong_cookie = issue(test_flow)
+        wrong_cookie.add_header("Cookie", checks[new_flow()])
+        assert json.loads(forbidden(wrong_cookie)) == {"error": "denied"}
         denied_flow = new_flow()
         assert json.loads(forbidden(issue(denied_flow, True))) == {"error": "denied"}
         assert json.loads(forbidden(issue(denied_flow))) == {"error": "denied"}

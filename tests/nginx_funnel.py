@@ -29,7 +29,7 @@ def events(path):
     for line in path.read_text(errors='replace').splitlines():
         try: value = json.loads(line)
         except ValueError: continue
-        if value.get('event', '').startswith('botfilter.challenge_'): result.append(value)
+        if value.get('event', '').startswith(('botfilter.challenge_', 'botfilter.browser_check_')): result.append(value)
     return result
 
 with tempfile.TemporaryDirectory(prefix='botfilter-funnel-') as name:
@@ -76,14 +76,27 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
             except OSError:
                 if process.poll() is not None: raise RuntimeError('NGINX exited')
                 time.sleep(.05)
+        signals = {'webdriver': False, 'languages': 2, 'screen_width': 1600, 'screen_height': 1600}
+        def precheck(path, first):
+            assert b'data-flow=' not in first
+            ticket = re.search(rb'data-ticket="([A-Za-z0-9_-]+)"', first).group(1).decode()
+            code, headers, _ = request(base, '/__botfilter/browser-check',
+                    data=json.dumps(dict(ticket=ticket, signals=signals)).encode(),
+                    headers={'Content-Type': 'application/json'})
+            assert code == 200 and headers['Set-Cookie'].startswith('botfilter_check=')
+            cookie = headers['Set-Cookie'].split(';', 1)[0]
+            status, _, page = request(base, path, headers={'Cookie': cookie})
+            assert status == 403 and b'data-flow=' in page
+            return page, cookie
+
         assert status == 403
+        page, cookie = precheck('/mod/1', page)
         match = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', page)
         assert match and b'risk_test' not in page
         flow = match.group(1).decode()
         assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 403
-        signals = {'webdriver': False, 'languages': 2, 'screen_width': 1600, 'screen_height': 1600}
         def issue(token):
-            headers = {'X-Botfilter-Flow': token, 'X-Botfilter-Signals': json.dumps(signals)}
+            headers = {'Cookie': cookie, 'X-Botfilter-Flow': token, 'X-Botfilter-Signals': json.dumps(signals)}
             for _ in range(100):
                 status, _, raw = request(base, '/__botfilter/challenge', headers=headers)
                 if status == 200: break
@@ -116,7 +129,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         assert status == 200 and 'Set-Cookie' in headers
         assert verify(second)[0] == 403
         status, _, abandoned_page = request(base, '/mod/2')
-        assert status == 403 and b'data-flow=' in abandoned_page
+        assert status == 403
+        abandoned_page, _ = precheck('/mod/2', abandoned_page)
         first_names = re.search(rb'data-bindings="([A-Za-z0-9_ -]+)"', page).group(1).split()
         next_names = re.search(rb'data-bindings="([A-Za-z0-9_ -]+)"', abandoned_page).group(1).split()
         assert len(first_names) == len(set(first_names)) == 7
@@ -128,19 +142,21 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
             observed = events(temp / 'error.log')
             if sum(e['event'] == 'botfilter.challenge_failed' for e in observed) >= 2 and sum(e['event'] == 'botfilter.challenge_offered' for e in observed) >= 2 and any(e['event'] == 'botfilter.challenge_passed' for e in observed): break
             time.sleep(.05)
-        kinds = ('challenge_offered', 'challenge_page_response', 'challenge_viewed', 'challenge_issued', 'challenge_failed', 'challenge_passed')
+        kinds = ('browser_check_offered', 'browser_check_escalated', 'challenge_offered', 'challenge_page_response', 'challenge_viewed', 'challenge_issued', 'challenge_failed', 'challenge_passed')
         passed = next(e for e in observed if e['event'] == 'botfilter.challenge_passed')
         linked = [e for e in observed if e.get('flow_id') == passed['flow_id']]
         for kind in kinds: assert any(e['event'] == 'botfilter.' + kind for e in linked), (kind, linked)
         assert all(e['reason'] == 'risk_test' and e['origin_method'] == 'GET' for e in linked)
         assert len({e['flow_id'] for e in observed if e['event'] == 'botfilter.challenge_offered'}) == 2
         assert all(t['ticket'] not in json.dumps(observed) for t in (first, second)) and flow not in json.dumps(observed)
-        limit_flow = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', request(base, '/mod/3')[2]).group(1).decode()
+        limit_page, cookie = precheck('/mod/3', request(base, '/mod/3')[2])
+        limit_flow = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', limit_page).group(1).decode()
         for _ in range(3):
             assert limit_flow
             limit_flow = reject(issue(limit_flow))
         assert limit_flow is None
-        invalid = issue(re.search(rb'data-flow="([A-Za-z0-9_-]+)"', request(base, '/mod/4')[2]).group(1).decode())
+        invalid_page, cookie = precheck('/mod/4', request(base, '/mod/4')[2])
+        invalid = issue(re.search(rb'data-flow="([A-Za-z0-9_-]+)"', invalid_page).group(1).decode())
         invalid['solution'] = first['solution']
         assert reject(invalid) is None
         print('CAPTCHA offered/viewed/issued/failed/passed events correlate; incomplete flow stays distinct')

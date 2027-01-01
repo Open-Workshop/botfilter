@@ -97,7 +97,7 @@ pub(super) fn prepare_html(request: &mut http::Request) -> Result<bool, ()> {
                 .browser_check_context(
                     ip,
                     header(request, "referer").is_none_or(str::is_empty),
-                    false,
+                    BrowserGate::None,
                 )
                 .map_err(|_| ())?;
             let flow = runtime
@@ -154,7 +154,12 @@ fn record_timeout(worker: &Worker, flow: &FlowContext, now: u64, detail: &str) {
     }
 }
 
-pub(super) fn enforce(worker: &Worker, check: &BackgroundCheck, decision: &mut Decision, now: u64) {
+pub(super) fn enforce(
+    worker: &Worker,
+    check: &BackgroundCheck,
+    decision: &mut Decision,
+    now: u64,
+) -> bool {
     let (action, reason) = match check.state {
         BackgroundState::Denied => (Action::Deny, "background_denied"),
         BackgroundState::Challenge => (Action::Challenge, "background_escalated"),
@@ -162,10 +167,11 @@ pub(super) fn enforce(worker: &Worker, check: &BackgroundCheck, decision: &mut D
             record_timeout(worker, &check.flow, now, "next_request");
             (Action::Challenge, "background_timeout")
         }
-        BackgroundState::Pending => return,
+        BackgroundState::Pending => return false,
     };
     decision.action = action;
     decision.reason = reason.into();
+    true
 }
 
 #[derive(Deserialize)]

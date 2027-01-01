@@ -99,6 +99,26 @@ impl Policy {
             .any(|prefix| path_matches(path, prefix))
     }
 
+    /// Shared by regional checks and the response renderer. A resource must
+    /// never obtain access just because an interactive page would be useless.
+    pub(crate) fn page_path(&self, path: &str) -> bool {
+        let path = path.trim_end_matches('/');
+        if self.is_api_path(path)
+            || path == "/healthz"
+            || ["/_app", "/static", "/assets", "/download"]
+                .iter()
+                .any(|prefix| path_matches(path, prefix))
+        {
+            return false;
+        }
+        let leaf = path.rsplit('/').next().unwrap_or_default();
+        if leaf == "download" {
+            return false;
+        }
+        leaf.rsplit_once('.')
+            .is_none_or(|(_, ext)| ext.eq_ignore_ascii_case("html"))
+    }
+
     pub fn is_api_bot(&self, path: &str, user_agent: &str) -> bool {
         is_declared_api_bot(user_agent) && self.is_api_path(path)
     }
@@ -193,7 +213,7 @@ impl Policy {
                 HintMatch::Unknown => "unknown",
             },
             request.direct,
-            request.website && !self.is_api_path(request.path),
+            request.website && self.page_path(request.path),
         ))?;
         Self::parse_decision(result)
     }
@@ -519,7 +539,7 @@ mod tests {
         req.fingerprint = crate::fingerprint::assess("unrecognized-bot", None);
         assert_eq!(policy.decide(&req).unwrap().action, Action::Challenge);
         let context = BrowserCheckContext {
-            requires_precheck: true,
+            gate: crate::token::BrowserGate::Automatic,
             country: Some("CN".into()),
             asn: None,
             direct: true,
@@ -566,7 +586,7 @@ mod tests {
         )
         .unwrap();
         let context = BrowserCheckContext {
-            requires_precheck: true,
+            gate: crate::token::BrowserGate::Automatic,
             country: Some("SG".into()),
             asn: None,
             direct: true,

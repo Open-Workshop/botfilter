@@ -65,10 +65,19 @@ impl FlowContext {
     }
 }
 
+/// Only an automatic check may grant a session without a completed puzzle.
+/// This value travels in the authenticated ticket, never in the browser's signals.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub enum BrowserGate {
+    #[default]
+    None,
+    Automatic,
+    BeforeCaptcha,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct BrowserCheckContext {
-    /// Only flows started on the standalone page must present a browser result.
-    pub requires_precheck: bool,
+    pub gate: BrowserGate,
     pub country: Option<String>,
     pub asn: Option<u32>,
     pub direct: bool,
@@ -319,7 +328,10 @@ impl Tokens {
         flow: &FlowContext,
         issuer_host: &str,
     ) -> anyhow::Result<String> {
-        ensure!(flow.browser_check.requires_precheck, "not a browser check");
+        ensure!(
+            flow.browser_check.gate != BrowserGate::None,
+            "not a browser check"
+        );
         let aad = [BROWSER_CHECK_AAD, self.challenge_instance.as_slice()].concat();
         self.seal(
             &BrowserTicket {
@@ -348,7 +360,10 @@ impl Tokens {
         flow: &FlowContext,
         signals: &crate::policy::BrowserCheckSignals,
     ) -> anyhow::Result<String> {
-        ensure!(flow.browser_check.requires_precheck, "not a browser check");
+        ensure!(
+            flow.browser_check.gate != BrowserGate::None,
+            "not a browser check"
+        );
         self.seal(
             &BrowserResult {
                 flow: flow.clone(),
@@ -375,7 +390,10 @@ impl Tokens {
         now: u64,
     ) -> anyhow::Result<FlowContext> {
         check_time(flow.issued, now, self.challenge_ttl)?;
-        ensure!(flow.browser_check.requires_precheck, "not a browser check");
+        ensure!(
+            flow.browser_check.gate != BrowserGate::None,
+            "not a browser check"
+        );
         ensure!(
             bool::from(flow.user_agent.ct_eq(&hash_ua(user_agent))),
             "user agent mismatch"
@@ -749,7 +767,7 @@ mod tests {
             .unwrap();
         assert!(tokens.seal_browser_check(&flow, "issuer.test").is_err());
         flow.browser_check = BrowserCheckContext {
-            requires_precheck: true,
+            gate: BrowserGate::Automatic,
             country: Some("CN".into()),
             asn: None,
             direct: true,

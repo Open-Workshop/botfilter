@@ -107,15 +107,6 @@ local function standard_screen(width, height)
     return screens[width] and screens[width][height]
 end
 
--- Leave downloads, assets and health probes under the ordinary policy.
--- Both extensionless pages and the old site's HTML URLs are navigable.
-local function page_path(path)
-    if path == "/healthz" or path:match("^/mod/%d+/download/?$") then return false end
-    if path:match("^/_app/") or path:match("^/static/") or path:match("^/assets/") then return false end
-    local extension = path:match("%.([^./]+)/?$")
-    return not extension or extension == "html"
-end
-
 return function(request)
     if request.webdriver then return { action = "deny", reason = "webdriver" } end
     if request.stage == "browser_check" then
@@ -141,11 +132,11 @@ return function(request)
     end
     if request.asn and monitored_asns[request.asn] then add(1, "monitored_asn") end
     if request.country and monitored_countries[request.country] then add(1, "monitored_country") end
-    if request.website and request.method == "GET" and request.direct
-        and check_countries[request.country] and page_path(request.path) then
-        return { action = "check", reason = "direct_network_profile" }
-    end
     local reason = #reasons == 0 and "no_risk_signals" or table.concat(reasons, ",")
     if score >= 2 then return { action = "challenge", reason = reason } end
+    if request.website and request.method == "GET" and request.direct
+        and check_countries[request.country] then
+        return { action = "check", reason = "direct_network_profile" }
+    end
     return { action = "allow", reason = reason }
 end
