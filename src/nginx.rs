@@ -361,8 +361,10 @@ unsafe extern "C" fn botfilter_variable(
     let bytes: &[u8] = match (field, ctx) {
         (3, Some(c)) if !c.background_id.data.is_null() => c.background_id.as_bytes(),
         (3, _) => b"",
-        (1, Some(c)) => &c.engine[..c.len],
-        (1, None) => b"none",
+        // A background check also owns a context, but has no crawler engine.
+        // An empty value would make nginx drop the header and disable analytics.
+        (1, Some(c)) if c.len > 0 => &c.engine[..c.len],
+        (1, _) => b"none",
         _ => match ctx.map(|c| c.status).unwrap_or(CrawlerStatus::NotClaimed) {
             CrawlerStatus::NotClaimed => b"not_claimed",
             CrawlerStatus::Pending => b"pending",
@@ -503,10 +505,8 @@ fn set_browser_result_cookie(request: &mut http::Request, runtime: &Runtime, res
         .is_some()
 }
 
-/// This variable is computed by NGINX configuration from a verified TLS client
-/// certificate. It is not read from an HTTP header supplied by the client.
-fn trusted_device(request: &mut http::Request) -> bool {
-    let name = b"botfilter_trusted_device";
+/// Read a server-side map, never a request header named by the client.
+fn nginx_flag(request: &mut http::Request, name: &'static [u8]) -> bool {
     let mut variable = ngx_str_t {
         len: name.len(),
         data: name.as_ptr().cast_mut(),
@@ -673,7 +673,8 @@ fn handle(request: &mut http::Request) -> Status {
             return HTTPStatus::SERVICE_UNAVAILABLE.into();
         };
         let runtime = &worker.runtime;
-        let trusted = trusted_device(request);
+        let trusted = nginx_flag(request, b"botfilter_trusted_device");
+        let archive_route = nginx_flag(request, b"botfilter_archive_request");
         let host_value = header(request, "host").unwrap_or("").to_owned();
         let host = host_value.as_str();
         if !runtime.config().monitors_host(host) {
@@ -813,7 +814,13 @@ fn handle(request: &mut http::Request) -> Status {
         if !store_crawler(request, crawler) {
             return Status::NGX_ERROR;
         }
-        let mut decision = if trusted {
+        // A crawler's archive request must not reach Manager (which registers
+        // downloads) or redirect from Storage to a challenge on the issuer.
+        let mut decision = if archive_route
+            && let Some(deny) = crate::policy::crawler_archive_decision(crawler.status)
+        {
+            Ok(deny)
+        } else if trusted {
             Ok(Decision {
                 action: Action::Allow,
                 reason: "trusted_device".into(),

@@ -45,6 +45,15 @@ impl Decision {
     }
 }
 
+#[cfg(any(feature = "nginx-module", test))]
+pub(crate) fn crawler_archive_decision(status: CrawlerStatus) -> Option<Decision> {
+    match status {
+        CrawlerStatus::Verified => Some(decision(Action::Deny, "crawler_archive_verified")),
+        CrawlerStatus::Pending => Some(decision(Action::Deny, "crawler_archive_pending")),
+        CrawlerStatus::NotClaimed | CrawlerStatus::Impersonated => None,
+    }
+}
+
 pub fn crawler_decision(status: CrawlerStatus) -> Option<Decision> {
     match status {
         CrawlerStatus::Verified => Some(decision(Action::Allow, "crawler_verified")),
@@ -328,6 +337,19 @@ mod tests {
             website: true,
             crawler,
             has_valid_session: false,
+        }
+    }
+
+    #[test]
+    fn archive_restriction_only_applies_to_indexers() {
+        for status in [CrawlerStatus::Verified, CrawlerStatus::Pending] {
+            let blocked = crawler_archive_decision(status).unwrap();
+            assert_eq!(blocked.action, Action::Deny);
+            assert!(!blocked.policy_evaluated);
+            assert_eq!(crawler_decision(status).unwrap().action, Action::Allow);
+        }
+        for status in [CrawlerStatus::Impersonated, CrawlerStatus::NotClaimed] {
+            assert!(crawler_archive_decision(status).is_none());
         }
     }
 
