@@ -171,7 +171,8 @@ http {{
         assert not forbidden(urllib.request.Request(base + "/mod/1", method="HEAD", headers=probe))
         for path in ["/", "/mod/2?build=123"]:
             page = forbidden(urllib.request.Request(base + path, headers=clean))
-            assert "Checking your browser" in page and "data-ticket" in page
+            assert 'data-check="Checking your browser"' in page and "data-ticket" in page
+            assert "<h1>JavaScript required</h1>" in page and "<title>JavaScript required</title>" in page
             referred = {**clean, "Referer": "https://example.org/"}
             with urllib.request.urlopen(urllib.request.Request(base + path, headers=referred), timeout=3) as response:
                 assert response.read() == b"ok"

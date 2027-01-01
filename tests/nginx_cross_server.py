@@ -120,7 +120,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
         assert location.startswith(issuer + "/__botfilter/page?")
         with open_url(location) as response:
             html = response.read().decode()
-            assert "Проверяем браузер" in html and 'Пишете бота?' in html
+            assert 'data-check="Проверяем браузер"' in html and 'Пишете бота?' in html
+            assert '<h1>Требуется JavaScript</h1>' in html and '<title>Требуется JavaScript</title>' in html
             assert '</main><aside' in html and html.index('ScrapingOWDB/MyBot/1') < html.index('<script')
             assert f'href="{issuer}/apis"' in html and len(html.encode()) <= 12 * 1024
         for path in ["/image.webp", "/static/asset", "/mod/1/download", "/api/item"]:
@@ -185,7 +186,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert error.headers["Cache-Control"] == "no-store"
         with open_url(validation["challenge_url"]) as response:
             html = response.read().decode()
-            assert "Проверяем браузер" in html and 'Пишете бота?' in html
+            assert 'data-check="Проверяем браузер"' in html and 'Пишете бота?' in html
+            assert '<h1>Требуется JavaScript</h1>' in html and '<title>Требуется JavaScript</title>' in html
             assert '</main><aside' in html and html.index('ScrapingOWDB/MyBot/1') < html.index('<script')
             assert f'href="{issuer}/apis"' in html and len(html.encode()) <= 12 * 1024
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]

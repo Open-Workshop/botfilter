@@ -52,6 +52,7 @@ if (script.dataset.background) {
   });
 } else {
   const main = document.querySelector('main');
+  document.title = main.querySelector('h1').textContent = main.dataset.check;
   check(main).catch(() => {
     main.querySelector('i').remove();
     main.querySelector('p').textContent = main.dataset.error;

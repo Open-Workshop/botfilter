@@ -166,6 +166,14 @@ const TEXT: &[(&str, [&str; 3])] = &[
         ],
     ),
     (
+        "js_required",
+        [
+            "JavaScript required",
+            "Требуется JavaScript",
+            "需要 JavaScript",
+        ],
+    ),
+    (
         "check",
         [
             "Checking your browser",
@@ -284,10 +292,10 @@ mod tests {
         )
         .unwrap();
         let plain = PageWithApiHelp::new(html, None, None).unwrap();
-        for (lang, text) in [
-            ("ru", "Пишете бота?"),
-            ("zh", "机器人"),
-            ("en", "Building a bot?"),
+        for (lang, text, required) in [
+            ("ru", "Пишете бота?", "Требуется JavaScript"),
+            ("zh", "机器人", "需要 JavaScript"),
+            ("en", "Building a bot?", "JavaScript required"),
         ] {
             let minimal = page.select(Some(lang), false);
             assert_eq!(minimal, plain.select(Some(lang), true));
@@ -299,6 +307,8 @@ mod tests {
             let hint = body.split_once("<aside").unwrap().1;
             let with_check = check.select(Some(lang), true);
             assert!(with_check.contains(&format!("</main><aside{hint}</div>")));
+            assert!(with_check.contains(&format!("<title>{required}</title>")));
+            assert!(with_check.contains(&format!("<h1>{required}</h1>")));
             assert!(with_check.contains(">check()</script>"));
             assert!(!check.select(Some(lang), false).contains("<aside"));
             let example = body
