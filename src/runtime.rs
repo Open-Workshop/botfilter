@@ -204,10 +204,10 @@ impl Runtime {
                 config.captcha_pool_size,
                 config.captcha_workers,
                 &config.captcha_layout,
-                observation,
+                observation.clone(),
             )?)
         };
-        let crawlers = CrawlerVerifier::start(config.crawlers.clone())?;
+        let crawlers = CrawlerVerifier::start_observed(config.crawlers.clone(), observation)?;
         let session_cache = RefCell::new(LruCache::new(
             NonZeroUsize::new(config.session_cache_entries).unwrap(),
         ));

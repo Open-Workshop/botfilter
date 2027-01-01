@@ -12,11 +12,13 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded as channel_bounded};
+use rand::{TryRngCore, rngs::OsRng};
 use serde::Serialize;
 
 use crate::{
     config::{EnforcementMode, NodeMode},
-    policy::{Action, Decision},
+    crawler::{CrawlerIdentity, Verification},
+    policy::{Action, CrawlerStatus, Decision},
     token::FlowContext,
 };
 
@@ -36,6 +38,8 @@ pub struct Observation {
     host: String,
     path: String,
     user_agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crawler_check_id: Option<String>,
 }
 
 pub struct Context<'a> {
@@ -88,6 +92,7 @@ impl Observation {
             host: bounded(context.host, max_bytes),
             path: bounded(context.path, max_bytes),
             user_agent: bounded(context.user_agent, max_bytes),
+            crawler_check_id: None,
         }
     }
 }
@@ -143,6 +148,25 @@ impl FunnelEvent {
 enum Event {
     Decision(Observation),
     Funnel(FunnelEvent),
+    CrawlerResult {
+        event: &'static str,
+        node_mode: NodeMode,
+        timestamp_unix_ms: u64,
+        crawler_engine: String,
+        crawler_check_id: String,
+        crawler_status: CrawlerStatus,
+        reason: Verification,
+        duration_ns: u64,
+        queue_ns: u64,
+        cached: bool,
+    },
+    CrawlerSkipped {
+        event: &'static str,
+        node_mode: NodeMode,
+        timestamp_unix_ms: u64,
+        crawler_engine: String,
+        reason: &'static str,
+    },
     CaptchaTiming {
         event: &'static str,
         node_mode: NodeMode,
@@ -162,11 +186,35 @@ pub enum VerificationOutcome {
 #[derive(Clone)]
 pub struct ObservationSink {
     node_mode: NodeMode,
+    worker_id: u64,
     sender: Sender<Event>,
     dropped: Arc<AtomicU64>,
 }
 
 impl ObservationSink {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Receiver<Vec<u8>>) {
+        struct Lines(Sender<Vec<u8>>);
+        impl Write for Lines {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.send(data.to_vec()).map_err(io::Error::other)?;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sender, lines) = channel_bounded(32);
+        let sink = Self::start(
+            NodeMode::Validator,
+            32,
+            Duration::from_secs(1),
+            Lines(sender),
+        )
+        .unwrap();
+        (sink, lines)
+    }
+
     pub fn stderr(node_mode: NodeMode, capacity: usize, interval: Duration) -> io::Result<Self> {
         Self::start(node_mode, capacity, interval, io::stderr())
     }
@@ -177,6 +225,8 @@ impl ObservationSink {
         interval: Duration,
         writer: W,
     ) -> io::Result<Self> {
+        // Each Nginx worker owns a separate cache and generation counter.
+        let worker_id = OsRng.try_next_u64().map_err(io::Error::other)?;
         let (sender, receiver) = bounded_channel(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         let worker_dropped = Arc::clone(&dropped);
@@ -187,13 +237,52 @@ impl ObservationSink {
             })?;
         Ok(Self {
             node_mode,
+            worker_id,
             sender,
             dropped,
         })
     }
 
-    pub fn record(&self, observation: Observation) {
+    fn crawler_check_id(&self, generation: u64) -> String {
+        format!("{:016x}-{:x}", self.worker_id, generation)
+    }
+
+    pub fn record(&self, mut observation: Observation, crawler: CrawlerIdentity<'_>) {
+        observation.crawler_check_id = crawler.generation.map(|n| self.crawler_check_id(n));
         self.record_event(Event::Decision(observation));
+    }
+
+    pub(crate) fn record_crawler_result(
+        &self,
+        engine: &str,
+        generation: u64,
+        result: Verification,
+        elapsed: Duration,
+        queued: Duration,
+        cached: bool,
+    ) {
+        self.record_event(Event::CrawlerResult {
+            event: "botfilter.crawler_verification",
+            node_mode: self.node_mode,
+            timestamp_unix_ms: now_ms(),
+            crawler_engine: engine.to_owned(),
+            crawler_check_id: self.crawler_check_id(generation),
+            crawler_status: result.status(),
+            reason: result,
+            duration_ns: ns(elapsed),
+            queue_ns: ns(queued),
+            cached,
+        });
+    }
+
+    pub(crate) fn record_crawler_skip(&self, engine: &str, reason: &'static str) {
+        self.record_event(Event::CrawlerSkipped {
+            event: "botfilter.crawler_not_started",
+            node_mode: self.node_mode,
+            timestamp_unix_ms: now_ms(),
+            crawler_engine: engine.to_owned(),
+            reason,
+        });
     }
 
     pub fn record_funnel(&self, event: FunnelEvent) {
@@ -230,10 +319,8 @@ impl ObservationSink {
         self.record_event(Event::CaptchaTiming {
             event,
             node_mode: self.node_mode,
-            timestamp_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |time| time.as_millis() as u64),
-            duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            timestamp_unix_ms: now_ms(),
+            duration_ns: ns(elapsed),
             outcome_detail,
         });
     }
@@ -246,6 +333,16 @@ impl ObservationSink {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+fn ns(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn bounded_channel(capacity: usize) -> (Sender<Event>, Receiver<Event>) {
@@ -305,6 +402,12 @@ fn write_observations<W: Write>(
 mod tests {
     use super::*;
 
+    const NO_CRAWLER: CrawlerIdentity<'static> = CrawlerIdentity {
+        status: CrawlerStatus::NotClaimed,
+        engine: None,
+        generation: None,
+    };
+
     fn context<'a>(path: &'a str) -> Context<'a> {
         Context {
             node_mode: NodeMode::Validator,
@@ -361,6 +464,7 @@ mod tests {
     fn captcha_costs_keep_queue_time_and_failures_separate() {
         let (sender, receiver) = bounded_channel(5);
         let sink = ObservationSink {
+            worker_id: 1,
             node_mode: NodeMode::Issuer,
             sender,
             dropped: Arc::new(AtomicU64::new(0)),
@@ -400,12 +504,13 @@ mod tests {
         let (sender, receiver) = bounded_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let sink = ObservationSink {
+            worker_id: 1,
             node_mode: NodeMode::Validator,
             sender,
             dropped: Arc::clone(&dropped),
         };
-        sink.record(Observation::new(context("/first"), None, 64));
-        sink.record(Observation::new(context("/second"), None, 64));
+        sink.record(Observation::new(context("/first"), None, 64), NO_CRAWLER);
+        sink.record(Observation::new(context("/second"), None, 64), NO_CRAWLER);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert!(
             matches!(receiver.try_recv().unwrap(), Event::Decision(event) if event.path == "/first")
@@ -468,7 +573,7 @@ mod tests {
         )
         .unwrap();
         sink.dropped.fetch_add(3, Ordering::Relaxed);
-        sink.record(Observation::new(context("/mod"), None, 64));
+        sink.record(Observation::new(context("/mod"), None, 64), NO_CRAWLER);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if output

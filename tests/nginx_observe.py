@@ -114,6 +114,12 @@ name = "test_wait"
 user_agent_tokens = ["FixturePending"]
 dns_suffixes = []
 networks = ["192.0.2.0/24"]
+
+[[crawlers.rules]]
+name = "test_dns"
+user_agent_tokens = ["FixtureLookup"]
+dns_suffixes = ["crawler.example.test"]
+networks = []
 '''
     source = source.replace('cors_preflight_hosts = []', 'cors_preflight_hosts = ["127.0.0.1"]')
     source = source.replace('cors_preflight_origins = []', 'cors_preflight_origins = ["https://site.test"]')
@@ -180,6 +186,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             for ua, expected in [
                 ("FixtureVerified", ("verified", "test_local")),
                 ("FixturePending", ("pending", "test_wait")),
+                ("FixtureLookup", ("pending", "test_dns")),
                 *([("Browser", ("not_claimed", "none"))] if mode == "observe" else []),
             ]:
                 probe = urllib.request.Request(base + "/crawler", headers={
@@ -189,6 +196,24 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     actual = response.headers["X-Crawler-Status"], response.headers["X-Crawler-Engine"]
                     assert actual == expected, (role, mode, ua, actual)
                     assert "Set-Cookie" not in response.headers and b"data-background=" not in response.read()
+            # No second visit with the lookup UA. Collect both events in either order.
+            for _ in range(120):
+                observed = events(work / "nginx.error.log")
+                results = [e for e in observed if e["event"] == "botfilter.crawler_verification"]
+                decisions = [e for e in observed if e.get("user_agent") == "FixtureLookup"]
+                if results and decisions:
+                    break
+                time.sleep(0.05)
+            assert len(results) == len(decisions) == 1, (results, decisions)
+            result = results[0]
+            assert result["crawler_check_id"] == decisions[0]["crawler_check_id"]
+            assert result["node_mode"] == role and result["crawler_engine"] == "test_dns"
+            assert result["cached"] and result["duration_ns"] >= result["queue_ns"] >= 0
+            assert "client_ip" not in result and "user_agent" not in result
+            assert result["crawler_status"] in ("impersonated", "pending")
+            assert any(e["event"] == "botfilter.crawler_not_started" and
+                       e["reason"] == "no_lookup_source" and e["crawler_engine"] == "test_wait"
+                       for e in observed)
             if mode == "observe":
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
                     conn.sendall(b'GET /header-casing HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nAccept-Language: ru\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n')

@@ -917,21 +917,25 @@ fn handle(request: &mut http::Request) -> Status {
             }
         }
         if let Some(observation) = &worker.observation {
-            observation.record(Observation::new(
-                ObservationContext {
-                    node_mode: runtime.config().node_mode,
-                    enforcement_mode: runtime.config().enforcement_mode,
-                    timestamp_unix_ms,
-                    duration_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    client_ip: ip,
-                    method: &method,
-                    host,
-                    path: &path,
-                    user_agent: &user_agent,
-                },
-                decision.as_ref().ok(),
-                runtime.config().telemetry_max_field_bytes,
-            ));
+            observation.record(
+                Observation::new(
+                    ObservationContext {
+                        node_mode: runtime.config().node_mode,
+                        enforcement_mode: runtime.config().enforcement_mode,
+                        timestamp_unix_ms,
+                        duration_ns: u64::try_from(started.elapsed().as_nanos())
+                            .unwrap_or(u64::MAX),
+                        client_ip: ip,
+                        method: &method,
+                        host,
+                        path: &path,
+                        user_agent: &user_agent,
+                    },
+                    decision.as_ref().ok(),
+                    runtime.config().telemetry_max_field_bytes,
+                ),
+                crawler,
+            );
         }
         if runtime.config().enforcement_mode == EnforcementMode::Observe {
             return Status::NGX_DECLINED;

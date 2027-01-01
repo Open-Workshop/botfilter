@@ -10,7 +10,8 @@ use crate::{
 };
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CrawlerStatus {
     NotClaimed,
     /// A crawler identity was claimed; verification is running or DNS failed.

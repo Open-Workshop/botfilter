@@ -1,0 +1,26 @@
+SET unmapped_fields = "nullify";
+FROM logs-apm.app.nginx_base-*,logs-ow.newstorage-*
+| WHERE @timestamp >= ?_tstart AND @timestamp <= ?_tend
+    AND (labels.botfilter_event IN ("botfilter.crawler_verification","botfilter.crawler_not_started")
+      OR botfilter_event IN ("botfilter.crawler_verification","botfilter.crawler_not_started"))
+| EVAL completed=COALESCE(labels.botfilter_event,botfilter_event)=="botfilter.crawler_verification",
+    engine=COALESCE(TO_STRING(labels.botfilter_crawler_engine),TO_STRING(botfilter_crawler_engine),"unknown"),
+    status=COALESCE(TO_STRING(labels.botfilter_crawler_status),TO_STRING(botfilter_crawler_status)),
+    why=COALESCE(labels.botfilter_reason,botfilter_reason),
+    node=COALESCE(labels.botfilter_node_mode,botfilter_node_mode),
+    ms=COALESCE(TO_DOUBLE(numeric_labels.botfilter_duration_ns),TO_DOUBLE(botfilter_duration_ns))/1000000.0,
+    queue_us=COALESCE(TO_DOUBLE(numeric_labels.botfilter_queue_ns),TO_DOUBLE(botfilter_queue_ns))/1000.0,
+    cached=COALESCE(TO_BOOLEAN(labels.botfilter_cached),TO_BOOLEAN(botfilter_cached))
+| EVAL engine=CASE(engine=="google","Google",engine=="yandex","Яндекс",engine=="bing","Bing",engine=="baidu","Baidu",engine=="openai_search","OpenAI Search",engine=="duckduckgo","DuckDuckGo",engine=="apple","Apple",engine=="naver","Naver",engine=="seznam","Seznam",engine=="mojeek","Mojeek",engine=="qwant","Qwant",engine=="petal","Petal",engine=="yahoo","Yahoo",engine=="perplexity_search","Perplexity",engine=="claude_search","Claude Search",engine)
+| EVAL engine=MV_APPEND(engine,"Все поисковики")
+| STATS `Завершено`=COUNT(*) WHERE completed,
+    `Подтверждены`=COUNT(*) WHERE status=="verified",
+    `Не совпали`=COUNT(*) WHERE status=="impersonated",
+    `Нет однозначного ответа`=COUNT(*) WHERE status=="pending",
+    `Не запущено`=COUNT(*) WHERE NOT completed,
+    `p50, мс`=MEDIAN(ms), `p95, мс`=PERCENTILE(ms,95), `Очередь p95, мкс`=PERCENTILE(queue_us,95)
+    BY `Поисковик`=engine
+| EVAL `Подтверждено, %`=ROUND(100.0*`Подтверждены`/CASE(`Завершено`>0,`Завершено`),2),
+    `p50, мс`=ROUND(`p50, мс`,3), `p95, мс`=ROUND(`p95, мс`,3), `Очередь p95, мкс`=ROUND(`Очередь p95, мкс`,1),
+    ord=CASE(`Поисковик`=="Все поисковики",0,1)
+| SORT ord ASC, `Завершено` DESC, `Поисковик` ASC | DROP ord
