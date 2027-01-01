@@ -17,7 +17,7 @@ struct Settings {
 
 fn generate(dir: &Path) -> anyhow::Result<()> {
     let settings: Settings = toml::from_str(include_str!("botfilter.toml"))?;
-    let pool = CaptchaPool::start(4, 1, &settings.captcha_layout)?;
+    let pool = CaptchaPool::start(4, 1, &settings.captcha_layout, None)?;
     fs::create_dir(dir).context("use a new directory for each run")?;
     let images = dir.join("images");
     fs::create_dir(&images)?;

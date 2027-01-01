@@ -29,7 +29,7 @@ def events(path):
     for line in path.read_text(errors='replace').splitlines():
         try: value = json.loads(line)
         except ValueError: continue
-        if value.get('event', '').startswith(('botfilter.challenge_', 'botfilter.browser_check_')): result.append(value)
+        if value.get('event', '').startswith(('botfilter.challenge_', 'botfilter.browser_check_', 'botfilter.captcha_')): result.append(value)
     return result
 
 with tempfile.TemporaryDirectory(prefix='botfilter-funnel-') as name:
@@ -149,6 +149,19 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         assert all(e['reason'] == 'risk_test' and e['origin_method'] == 'GET' for e in linked)
         assert len({e['flow_id'] for e in observed if e['event'] == 'botfilter.challenge_offered'}) == 2
         assert all(t['ticket'] not in json.dumps(observed) for t in (first, second)) and flow not in json.dumps(observed)
+        timings = [e for e in observed if e['event'].startswith('botfilter.captcha_')]
+        generated = [e for e in timings if e['event'] == 'botfilter.captcha_generation']
+        queued = [e for e in timings if e['event'] == 'botfilter.captcha_queue']
+        checked = [e for e in timings if e['event'] == 'botfilter.captcha_verification']
+        assert len(generated) >= 2 and all(e['outcome_detail'] == 'ready' for e in generated)
+        # Reused tickets above are rejected before reaching the verification pool.
+        assert [e['outcome_detail'] for e in queued] == ['started', 'started']
+        assert sorted(e['outcome_detail'] for e in checked) == ['accepted', 'rejected']
+        for e in timings:
+            assert set(e) == {'event', 'node_mode', 'duration_ns', 'timestamp_unix_ms', 'outcome_detail'}
+            assert e['node_mode'] == 'standalone' and e['timestamp_unix_ms'] > 0
+            assert isinstance(e['duration_ns'], int) and e['duration_ns'] > 0
+        print('CAPTCHA timings: background generation, queue, accepted and rejected answers, no replay duplicates')
         limit_page, cookie = precheck('/mod/3', request(base, '/mod/3')[2])
         limit_flow = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', limit_page).group(1).decode()
         for _ in range(3):

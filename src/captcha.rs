@@ -1,6 +1,6 @@
 //! Prepares image puzzles on bounded background workers, never on a request.
 
-use std::thread;
+use std::{thread, time::Instant};
 
 use anyhow::{Context, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, bounded};
 use rand::Rng;
 use serde::Deserialize;
 
-use crate::pictograms;
+use crate::{pictograms, telemetry::ObservationSink};
 
 /// Layout and difficulty are explicit so operators can tune generation cost.
 #[derive(Clone, Debug, Deserialize)]
@@ -150,7 +150,12 @@ impl CaptchaPool {
     }
 
     /// Create after the NGINX worker has forked, never in the master process.
-    pub fn start(capacity: usize, workers: usize, layout: &CaptchaLayout) -> anyhow::Result<Self> {
+    pub fn start(
+        capacity: usize,
+        workers: usize,
+        layout: &CaptchaLayout,
+        observation: Option<ObservationSink>,
+    ) -> anyhow::Result<Self> {
         ensure!(
             (1..=1024).contains(&capacity),
             "invalid CAPTCHA pool capacity"
@@ -160,14 +165,21 @@ impl CaptchaPool {
         let (sender, receiver) = bounded(capacity);
         for index in 0..workers {
             let sender = sender.clone();
+            let observation = observation.clone();
             let options = layout.options()?;
             thread::Builder::new()
                 .name(format!("botfilter-captcha-{index}"))
                 .spawn(move || {
                     let mut rng = rand::rng();
                     loop {
+                        // A full pool can block send indefinitely. Only measure preparation.
+                        let started = Instant::now();
+                        let result = prepare(&options, &mut rng);
+                        if let Some(sink) = &observation {
+                            sink.record_generation(started.elapsed(), result.is_ok());
+                        }
                         // Fail closed on generation errors rather than spin and burn CPU.
-                        let Ok(prepared) = prepare(&options, &mut rng) else {
+                        let Ok(prepared) = result else {
                             break;
                         };
                         if sender.send(prepared).is_err() {
@@ -205,7 +217,7 @@ mod tests {
             symbol_size: [36, 42],
             hint_symbol_size: [26, 30],
         };
-        let pool = CaptchaPool::start(1, 1, &layout).unwrap();
+        let pool = CaptchaPool::start(1, 1, &layout, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let prepared = loop {
             if let Some(item) = pool.try_take() {

@@ -1,0 +1,13 @@
+FROM logs-apm.app.nginx_base-*,logs-ow.newstorage-*
+| WHERE @timestamp >= ?_tstart AND @timestamp <= ?_tend
+    AND (labels.botfilter_event IN ("botfilter.captcha_generation","botfilter.captcha_queue","botfilter.captcha_verification")
+      OR botfilter_event IN ("botfilter.captcha_generation","botfilter.captcha_queue","botfilter.captcha_verification"))
+| EVAL stage=COALESCE(labels.botfilter_event,botfilter_event), outcome=labels.botfilter_outcome_detail, node=COALESCE(labels.botfilter_node_mode,botfilter_node_mode), us=COALESCE(TO_DOUBLE(numeric_labels.botfilter_duration_ns),TO_DOUBLE(botfilter_duration_ns))/1000.0
+| WHERE us IS NOT NULL AND us >= 0.0
+| EVAL server=CASE(node=="issuer","Base",node=="validator","Storage",node), step=CASE(
+    stage=="botfilter.captcha_generation","Генерация задания в фоне",
+    stage=="botfilter.captcha_queue","Ожидание проверки в очереди",
+    "Проверка ответа")
+| STATS `Замеров`=COUNT(*), `Отклонено ответов`=COUNT(*) WHERE outcome=="rejected", `Ошибки`=COUNT(*) WHERE outcome=="error", p50=MEDIAN(us), p95=PERCENTILE(us,95), p99=PERCENTILE(us,99), `Максимум`=MAX(us) BY `Сервер`=server, `Этап`=step
+| EVAL p50=ROUND(p50,1),p95=ROUND(p95,1),p99=ROUND(p99,1),`Максимум`=ROUND(`Максимум`,1)
+| SORT `Сервер` ASC, `Этап` ASC

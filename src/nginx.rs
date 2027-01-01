@@ -34,7 +34,10 @@ use crate::{
     policy::{Action, BrowserCheckSignals, CrawlerStatus, Decision},
     replay,
     runtime::{Incoming, PreparedRuntime, Runtime},
-    telemetry::{Context as ObservationContext, FunnelEvent, Observation, ObservationSink},
+    telemetry::{
+        Context as ObservationContext, FunnelEvent, Observation, ObservationSink,
+        VerificationOutcome,
+    },
     token::{
         BACKGROUND_SECONDS, BackgroundCheck, BackgroundState, BrowserGate, FlowContext, Tokens,
     },
@@ -237,18 +240,20 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
         };
         nonce
     };
-    match Runtime::from_prepared(prepared, instance) {
+    let config = prepared.config();
+    let observation = match ObservationSink::stderr(
+        config.node_mode,
+        config.telemetry_queue_capacity,
+        Duration::from_millis(config.telemetry_flush_interval_ms),
+    ) {
+        Ok(sink) => Some(sink),
+        Err(error) => {
+            eprintln!("botfilter telemetry initialization failed: {error}");
+            None
+        }
+    };
+    match Runtime::from_prepared(prepared, instance, observation.clone()) {
         Ok(runtime) => {
-            let observation = match ObservationSink::stderr(
-                runtime.config().telemetry_queue_capacity,
-                Duration::from_millis(runtime.config().telemetry_flush_interval_ms),
-            ) {
-                Ok(sink) => Some(sink),
-                Err(error) => {
-                    eprintln!("botfilter telemetry initialization failed: {error}");
-                    None
-                }
-            };
             if runtime.config().node_mode == NodeMode::Validator
                 || runtime.config().enforcement_mode == EnforcementMode::Observe
             {
@@ -1063,6 +1068,8 @@ struct VerifyBody {
 }
 
 struct VerifyJob {
+    observation: Option<ObservationSink>,
+    queued_at: Instant,
     request: *mut ngx_http_request_t,
     verifier: Arc<Tokens>,
     body: VerifyBody,
@@ -1333,6 +1340,10 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
             denied(request);
             return true;
         }
+        let task = unsafe { ngx_thread_task_alloc((*raw).pool, 0) };
+        if task.is_null() {
+            return false;
+        }
         let job = Box::new(VerifyJob {
             request: raw,
             verifier,
@@ -1342,11 +1353,9 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
             cookie_domain: worker.runtime.config().cookie_domain.clone(),
             result: None,
             flow,
+            observation: worker.observation.clone(),
+            queued_at: Instant::now(),
         });
-        let task = unsafe { ngx_thread_task_alloc((*raw).pool, 0) };
-        if task.is_null() {
-            return false;
-        }
         let job = Box::into_raw(job);
         unsafe {
             (*task).ctx = job.cast();
@@ -1367,6 +1376,7 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
 }
 
 unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) {
+    let started = Instant::now();
     let job = unsafe { &mut *data.cast::<VerifyJob>() };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1381,6 +1391,15 @@ unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) 
         )
     }))
     .ok();
+    let elapsed = started.elapsed();
+    if let Some(sink) = &job.observation {
+        let outcome = match &job.result {
+            Some(Ok(_)) => VerificationOutcome::Accepted,
+            Some(Err(_)) => VerificationOutcome::Rejected,
+            None => VerificationOutcome::Error,
+        };
+        sink.record_verification(started.duration_since(job.queued_at), elapsed, outcome);
+    }
 }
 
 unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {

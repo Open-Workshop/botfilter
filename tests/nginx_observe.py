@@ -217,6 +217,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                         break
                     time.sleep(0.05)
                 assert observed, "observation events did not reach NGINX error log"
+                assert not any(e['event'].startswith('botfilter.captcha_') for e in observed)
                 for _ in range(100):
                     observed = events(log)
                     if any(event.get('path') == '/header-casing' for event in observed): break
@@ -258,6 +259,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     recorded = events(work / 'nginx.error.log')
                     if any(e.get('reason') == 'cors_preflight' for e in recorded) and any(e.get('reason') == 'declared_api_bot' for e in recorded): break
                     time.sleep(.05)
+                if role == 'validator':
+                    assert not any(e['event'].startswith('botfilter.captcha_') for e in recorded)
                 assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'deny' and e.get('path') == '/challenge' for e in recorded)
                 assert any(e.get('mode') == 'enforce' and e.get('actual_action') == 'allow' and e.get('reason') == 'cors_preflight' for e in recorded)
                 assert any(e.get('mode') == 'enforce' and e.get('reason') == 'declared_api_bot' for e in recorded)

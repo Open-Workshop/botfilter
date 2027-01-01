@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded as channel_bounded};
@@ -24,7 +24,7 @@ use crate::{
 pub struct Observation {
     event: &'static str,
     mode: &'static str,
-    node_mode: &'static str,
+    node_mode: NodeMode,
     would_action: &'static str,
     actual_action: &'static str,
     reason: String,
@@ -72,11 +72,7 @@ impl Observation {
                 EnforcementMode::Observe => "observe",
                 EnforcementMode::Enforce => "enforce",
             },
-            node_mode: match context.node_mode {
-                NodeMode::Standalone => "standalone",
-                NodeMode::Issuer => "issuer",
-                NodeMode::Validator => "validator",
-            },
+            node_mode: context.node_mode,
             would_action,
             actual_action: if context.enforcement_mode == EnforcementMode::Observe {
                 "allow"
@@ -108,7 +104,7 @@ fn bounded(value: &str, max_bytes: usize) -> String {
 pub struct FunnelEvent {
     event: &'static str,
     mode: &'static str,
-    node_mode: &'static str,
+    node_mode: NodeMode,
     flow_id: String,
     reason: String,
     origin_host: String,
@@ -130,11 +126,7 @@ impl FunnelEvent {
         Self {
             event,
             mode: "enforce",
-            node_mode: match node_mode {
-                NodeMode::Standalone => "standalone",
-                NodeMode::Issuer => "issuer",
-                NodeMode::Validator => "validator",
-            },
+            node_mode,
             flow_id: flow.id.clone(),
             reason: flow.reason.clone(),
             origin_host: flow.origin_host.clone(),
@@ -151,20 +143,36 @@ impl FunnelEvent {
 enum Event {
     Decision(Observation),
     Funnel(FunnelEvent),
+    CaptchaTiming {
+        event: &'static str,
+        node_mode: NodeMode,
+        timestamp_unix_ms: u64,
+        duration_ns: u64,
+        outcome_detail: &'static str,
+    },
+}
+
+pub enum VerificationOutcome {
+    Accepted,
+    Rejected,
+    Error,
 }
 
 /// No file or network IO is performed by the request-handling thread.
+#[derive(Clone)]
 pub struct ObservationSink {
+    node_mode: NodeMode,
     sender: Sender<Event>,
     dropped: Arc<AtomicU64>,
 }
 
 impl ObservationSink {
-    pub fn stderr(capacity: usize, interval: Duration) -> io::Result<Self> {
-        Self::start(capacity, interval, io::stderr())
+    pub fn stderr(node_mode: NodeMode, capacity: usize, interval: Duration) -> io::Result<Self> {
+        Self::start(node_mode, capacity, interval, io::stderr())
     }
 
     fn start<W: Write + Send + 'static>(
+        node_mode: NodeMode,
         capacity: usize,
         interval: Duration,
         writer: W,
@@ -177,7 +185,11 @@ impl ObservationSink {
             .spawn(move || {
                 write_observations(receiver, worker_dropped, interval, writer);
             })?;
-        Ok(Self { sender, dropped })
+        Ok(Self {
+            node_mode,
+            sender,
+            dropped,
+        })
     }
 
     pub fn record(&self, observation: Observation) {
@@ -186,6 +198,44 @@ impl ObservationSink {
 
     pub fn record_funnel(&self, event: FunnelEvent) {
         self.record_event(Event::Funnel(event));
+    }
+
+    pub fn record_generation(&self, elapsed: Duration, success: bool) {
+        self.captcha_timing(
+            "botfilter.captcha_generation",
+            elapsed,
+            if success { "ready" } else { "error" },
+        );
+    }
+
+    pub fn record_verification(
+        &self,
+        queued: Duration,
+        elapsed: Duration,
+        outcome: VerificationOutcome,
+    ) {
+        self.captcha_timing("botfilter.captcha_queue", queued, "started");
+        self.captcha_timing(
+            "botfilter.captcha_verification",
+            elapsed,
+            match outcome {
+                VerificationOutcome::Accepted => "accepted",
+                VerificationOutcome::Rejected => "rejected",
+                VerificationOutcome::Error => "error",
+            },
+        );
+    }
+
+    fn captcha_timing(&self, event: &'static str, elapsed: Duration, outcome_detail: &'static str) {
+        self.record_event(Event::CaptchaTiming {
+            event,
+            node_mode: self.node_mode,
+            timestamp_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_millis() as u64),
+            duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            outcome_detail,
+        });
     }
 
     fn record_event(&self, event: Event) {
@@ -297,10 +347,49 @@ mod tests {
     }
 
     #[test]
+    fn captcha_costs_keep_queue_time_and_failures_separate() {
+        let (sender, receiver) = bounded_channel(5);
+        let sink = ObservationSink {
+            node_mode: NodeMode::Issuer,
+            sender,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        sink.record_generation(Duration::from_micros(20), false);
+        sink.record_verification(
+            Duration::from_nanos(50),
+            Duration::from_nanos(300),
+            VerificationOutcome::Rejected,
+        );
+        sink.record_verification(
+            Duration::ZERO,
+            Duration::from_nanos(100),
+            VerificationOutcome::Error,
+        );
+        sink.record_generation(Duration::from_millis(1), true);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        for (stage, ns, outcome) in [
+            ("generation", 20_000, "error"),
+            ("queue", 50, "started"),
+            ("verification", 300, "rejected"),
+            ("queue", 0, "started"),
+            ("verification", 100, "error"),
+        ] {
+            let item = serde_json::to_value(receiver.try_recv().unwrap()).unwrap();
+            assert_eq!(item["event"], format!("botfilter.captcha_{stage}"));
+            assert_eq!(item["node_mode"], "issuer");
+            assert_eq!(item["duration_ns"], ns);
+            assert_eq!(item["outcome_detail"], outcome);
+            assert!(item["timestamp_unix_ms"].as_u64().unwrap() > 0);
+            assert_eq!(item.as_object().unwrap().len(), 5);
+        }
+    }
+
+    #[test]
     fn full_queue_does_not_block_and_is_counted() {
         let (sender, receiver) = bounded_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let sink = ObservationSink {
+            node_mode: NodeMode::Validator,
             sender,
             dropped: Arc::clone(&dropped),
         };
@@ -327,9 +416,13 @@ mod tests {
             }
         }
         let output = Arc::new(Mutex::new(Vec::new()));
-        let sink =
-            ObservationSink::start(4, Duration::from_millis(10), Shared(Arc::clone(&output)))
-                .unwrap();
+        let sink = ObservationSink::start(
+            NodeMode::Validator,
+            4,
+            Duration::from_millis(10),
+            Shared(Arc::clone(&output)),
+        )
+        .unwrap();
         sink.dropped.fetch_add(3, Ordering::Relaxed);
         sink.record(Observation::new(context("/mod"), None, 64));
         let deadline = Instant::now() + Duration::from_secs(2);

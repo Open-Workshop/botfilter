@@ -20,6 +20,7 @@ use crate::{
         Action, BrowserCheckSignals, CrawlerStatus, Decision, Policy, Request, crawler_decision,
         is_declared_api_bot,
     },
+    telemetry::ObservationSink,
     token::{BrowserCheckContext, BrowserGate, FlowContext, RedirectGrant, Tokens},
 };
 
@@ -163,12 +164,13 @@ impl Runtime {
     }
 
     pub fn load(path: &Path, challenge_instance: [u8; 32]) -> anyhow::Result<Self> {
-        Self::from_prepared(&PreparedRuntime::load(path)?, challenge_instance)
+        Self::from_prepared(&PreparedRuntime::load(path)?, challenge_instance, None)
     }
 
     pub fn from_prepared(
         prepared: &PreparedRuntime,
         challenge_instance: [u8; 32],
+        observation: Option<ObservationSink>,
     ) -> anyhow::Result<Self> {
         let config = prepared.config.clone();
         let tokens = Tokens::new(
@@ -195,6 +197,7 @@ impl Runtime {
                 config.captcha_pool_size,
                 config.captcha_workers,
                 &config.captcha_layout,
+                observation,
             )?)
         };
         let crawlers = CrawlerVerifier::start(config.crawlers.clone())?;
@@ -548,7 +551,7 @@ mod tests {
         let prepared = PreparedRuntime::load(&path).unwrap();
         let source = fs::read(&prepared.config.browser_check_script).unwrap();
         assert_ne!(prepared.browser_check_script.as_ref(), source.as_slice());
-        let runtime = Runtime::from_prepared(&prepared, [7; 32]).unwrap();
+        let runtime = Runtime::from_prepared(&prepared, [7; 32], None).unwrap();
         assert!(Arc::ptr_eq(
             &prepared.browser_check_script,
             &runtime.browser_check_script
