@@ -15,7 +15,7 @@ use crate::{
     crawler::{CrawlerIdentity, CrawlerVerifier},
     fingerprint,
     geo::GeoDb,
-    pages::{DeniedPage, Page},
+    pages::{Page, PageWithApiHelp},
     policy::{
         Action, BrowserCheckSignals, CrawlerStatus, Decision, Policy, Request, crawler_decision,
         is_declared_api_bot,
@@ -56,8 +56,8 @@ pub struct ChallengeResponse {
 pub struct Runtime {
     config: Config,
     pub challenge_html: Page,
-    pub denied_html: DeniedPage,
-    pub browser_check_html: Page,
+    pub denied_html: PageWithApiHelp,
+    pub browser_check_html: PageWithApiHelp,
     pub browser_check_script: Arc<[u8]>,
     policy: Policy,
     geo: Arc<GeoDb>,
@@ -72,8 +72,8 @@ pub struct PreparedRuntime {
     config: Config,
     policy_source: String,
     challenge_html: Page,
-    denied_html: DeniedPage,
-    browser_check_html: Page,
+    denied_html: PageWithApiHelp,
+    browser_check_html: PageWithApiHelp,
     browser_check_script: Arc<[u8]>,
     key: [u8; 32],
     geo: Arc<GeoDb>,
@@ -125,8 +125,13 @@ impl PreparedRuntime {
             crate::browser_check::prepare_script(&config, &browser_check_source)?
         };
         let challenge_html = Page::scripted(&challenge_html, &browser_script)?;
-        let browser_check_html = Page::scripted(&browser_check_html, &browser_check_script)?;
-        let denied_html = DeniedPage::new(&denied_html, config.api_help_url()?.as_deref())?;
+        let api_url = config.api_help_url()?;
+        let browser_check_html = PageWithApiHelp::new(
+            &browser_check_html,
+            api_url.as_deref(),
+            Some(&browser_check_script),
+        )?;
+        let denied_html = PageWithApiHelp::new(&denied_html, api_url.as_deref(), None)?;
         for language in ["ru", "en", "zh"] {
             let lang = Some(language);
             // Reserve room for the encrypted per-request context and element names.
@@ -134,8 +139,11 @@ impl PreparedRuntime {
             ensure!(
                 challenge_page::render(challenge_html.select(lang), &reserve)?.len()
                     <= crate::pages::HTML_BUDGET
-                    && crate::browser_check::render(browser_check_html.select(lang), &reserve)
-                        .len()
+                    && crate::browser_check::render(
+                        browser_check_html.select(lang, true),
+                        &reserve
+                    )
+                    .len()
                         <= crate::pages::HTML_BUDGET,
                 "localized page with ticket exceeds single-flight budget"
             );

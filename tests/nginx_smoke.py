@@ -142,6 +142,7 @@ http {{
         def mandatory(path, headers):
             first = forbidden(urllib.request.Request(base + path, headers=headers))
             assert 'data-flow=' not in first and 'data-ticket=' in first
+            assert 'ScrapingOWDB' not in first and '/apis' not in first
             assert len(first.encode()) <= 12 * 1024
             ticket = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', first).group(1)
             check = urllib.request.Request(base + "/__botfilter/browser-check",

@@ -452,9 +452,10 @@ fn browser_page(
         return HTTPStatus::SERVICE_UNAVAILABLE.into();
     };
     let html = browser_check::render(
-        runtime
-            .browser_check_html
-            .select(header(request, "accept-language")),
+        runtime.browser_check_html.select(
+            header(request, "accept-language"),
+            runtime.config().show_api_help(host),
+        ),
         &ticket,
     );
     record_funnel(worker, "botfilter.browser_check_offered", flow, None);

@@ -56,28 +56,38 @@ impl Page {
 
 /// Both variants are localized before workers start. Never interpolate Host into HTML.
 #[derive(Clone)]
-pub struct DeniedPage {
+pub struct PageWithApiHelp {
     plain: Page,
     api: Option<Page>,
 }
 
-impl DeniedPage {
-    pub fn new(template: &str, api_url: Option<&str>) -> anyhow::Result<Self> {
-        let (plain, help) = template
-            .split_once("{{BOTFILTER_API_HELP}}")
-            .unwrap_or((template, ""));
-        let plain_page = Page::new(plain)?;
+impl PageWithApiHelp {
+    pub fn new(
+        template: &str,
+        api_url: Option<&str>,
+        script: Option<&[u8]>,
+    ) -> anyhow::Result<Self> {
+        const SLOT: &str = "{{BOTFILTER_API_HELP}}";
+        let prepare = |help: &str| {
+            let html = template.replace(SLOT, help);
+            match script {
+                Some(js) => Page::scripted(&html, js),
+                None => Page::new(&html),
+            }
+        };
+        let plain_page = prepare("")?;
         let api = api_url
-            .filter(|_| !help.is_empty())
+            .filter(|_| template.contains(SLOT))
             .map(|url| {
-                let extended = format!("{plain}{}", help.replace("{{BOTFILTER_API_URL}}", url));
-                Page::new(&extended)
+                let help = include_str!("../templates/api-help.html")
+                    .replace("{{BOTFILTER_API_URL}}", url);
+                prepare(&help)
             })
             .transpose()?;
         for page in std::iter::once(&plain_page).chain(&api) {
             ensure!(
                 page.0.iter().all(|html| html.len() <= HTML_BUDGET),
-                "denied page exceeds single-flight budget"
+                "page exceeds single-flight budget"
             );
         }
         Ok(Self {
@@ -266,8 +276,14 @@ mod tests {
     #[test]
     fn api_help_is_localized_and_optional_without_browser_code() {
         let html = include_str!("../templates/denied.html");
-        let page = DeniedPage::new(html, Some("/apis")).unwrap();
-        let plain = DeniedPage::new(html, None).unwrap();
+        let page = PageWithApiHelp::new(html, Some("/apis"), None).unwrap();
+        let check = PageWithApiHelp::new(
+            include_str!("../templates/browser-check.html"),
+            Some("/apis"),
+            Some(b"check()"),
+        )
+        .unwrap();
+        let plain = PageWithApiHelp::new(html, None, None).unwrap();
         for (lang, text) in [
             ("ru", "Пишете бота?"),
             ("zh", "机器人"),
@@ -280,8 +296,16 @@ mod tests {
             assert!(body.len() <= 1024 && !body.contains("{{") && body.contains(text));
             assert!(body.contains("href=\"/apis\"") && body.contains("User-Agent"));
             assert!(!body.contains("<script") && !body.contains("src="));
+            let hint = body.split_once("<aside").unwrap().1;
+            let with_check = check.select(Some(lang), true);
+            assert!(with_check.contains(&format!("</main><aside{hint}</div>")));
+            assert!(with_check.contains(">check()</script>"));
+            assert!(!check.select(Some(lang), false).contains("<aside"));
             let example = body
-                .split_once("<code>")
+                .split_once("<code ")
+                .unwrap()
+                .1
+                .split_once('>')
                 .unwrap()
                 .1
                 .split_once("</code>")
@@ -294,17 +318,11 @@ mod tests {
     #[test]
     fn pages_are_local_brand_free_and_bounded() {
         for (source, limit) in [
-            (
-                include_str!("../templates/denied.html")
-                    .split_once("{{BOTFILTER_API_HELP}}")
-                    .unwrap()
-                    .0,
-                400,
-            ),
+            (include_str!("../templates/denied.html"), 400),
             (include_str!("../templates/browser-check.html"), 1600),
             (include_str!("../templates/challenge.html"), 3100),
         ] {
-            let page = Page::new(source).unwrap();
+            let page = Page::new(&source.replace("{{BOTFILTER_API_HELP}}", "")).unwrap();
             for lang in ["ru", "zh-Hans", "en"] {
                 let body = page.select(Some(lang));
                 assert!(body.contains(&format!("lang=\"{lang}\"")));

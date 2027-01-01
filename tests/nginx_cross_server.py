@@ -119,7 +119,10 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             location = error.headers["Location"]
         assert location.startswith(issuer + "/__botfilter/page?")
         with open_url(location) as response:
-            assert "Проверяем браузер" in response.read().decode()
+            html = response.read().decode()
+            assert "Проверяем браузер" in html and 'Пишете бота?' in html
+            assert '</main><aside' in html and html.index('ScrapingOWDB/MyBot/1') < html.index('<script')
+            assert f'href="{issuer}/apis"' in html and len(html.encode()) <= 12 * 1024
         for path in ["/image.webp", "/static/asset", "/mod/1/download", "/api/item"]:
             try:
                 open_url(storage + path, headers=suspicious)
@@ -181,7 +184,10 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert validation["challenge_url"].startswith(issuer + "/__botfilter/page?")
             assert error.headers["Cache-Control"] == "no-store"
         with open_url(validation["challenge_url"]) as response:
-            assert "Проверяем браузер" in response.read().decode()
+            html = response.read().decode()
+            assert "Проверяем браузер" in html and 'Пишете бота?' in html
+            assert '</main><aside' in html and html.index('ScrapingOWDB/MyBot/1') < html.index('<script')
+            assert f'href="{issuer}/apis"' in html and len(html.encode()) <= 12 * 1024
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
         signals = {'X-Botfilter-Signals': json.dumps(unusual_screen), 'X-Botfilter-Flow': context.group(1)}
