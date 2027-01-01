@@ -536,20 +536,25 @@ fn issue_challenge(
     let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
         .to_str()
         .unwrap_or("");
-    let (return_to, flow) = match redirect_query(query) {
-        Ok(Some(token)) => match runtime.resolve_redirect(&token, user_agent, now) {
-            Ok(grant) => (Some(grant.destination), grant.flow),
-            Err(_) => return HTTPStatus::FORBIDDEN.into(),
-        },
-        Ok(None) => (
-            None,
-            header(request, "x-botfilter-flow")
-                .and_then(|token| runtime.verifier().open_flow(token, user_agent, now).ok()),
-        ),
-        Err(_) => return HTTPStatus::BAD_REQUEST.into(),
-    };
-    let Some(flow) = flow else {
+    let Some(flow) = header(request, "x-botfilter-flow")
+        .and_then(|token| runtime.verifier().open_flow(token, user_agent, now).ok())
+    else {
         return denied(request);
+    };
+    let return_to = match redirect_query(query) {
+        Ok(Some(token)) => match runtime.resolve_redirect(&token, user_agent, now) {
+            Ok(grant)
+                if grant
+                    .flow
+                    .as_ref()
+                    .is_some_and(|origin| origin.id == flow.id) =>
+            {
+                Some(grant.destination)
+            }
+            _ => return denied(request),
+        },
+        Ok(None) => None,
+        Err(_) => return HTTPStatus::BAD_REQUEST.into(),
     };
     if flow.browser_check.requires_precheck
         && !browser_result(request, runtime, user_agent, now)
@@ -565,7 +570,7 @@ fn issue_challenge(
     let Ok(decision) = runtime.evaluate_browser_check(user_agent, &flow, &signals) else {
         return HTTPStatus::SERVICE_UNAVAILABLE.into();
     };
-    let issue_key = format!("issue:{}", flow.id);
+    let issue_key = format!("issue:{}:{}", flow.id, flow.captcha_attempt);
     if !decision.accepts_browser_check() {
         consume_once(worker, &issue_key, now);
         record_funnel(
@@ -691,14 +696,6 @@ fn handle(request: &mut http::Request) -> Status {
             }
             "/browser-check" if method == "POST" => {
                 return begin_browser_check(request, runtime.config().max_verify_body_bytes);
-            }
-            "/challenge.js" if method == "GET" => {
-                return respond(
-                    request,
-                    HTTPStatus::OK,
-                    "application/javascript",
-                    &runtime.browser_script,
-                );
             }
             "/page" if method == "GET" && runtime.config().node_mode == NodeMode::Issuer => {
                 let query = unsafe { NgxStr::from_ngx_str(request.as_ref().args) }
@@ -1049,7 +1046,7 @@ struct VerifyJob {
     user_agent: String,
     cookie_name: String,
     cookie_domain: String,
-    result: Option<String>,
+    result: Option<anyhow::Result<String>>,
     flow: FlowContext,
 }
 
@@ -1265,8 +1262,36 @@ unsafe fn queue_verification(raw: *mut ngx_http_request_t) -> bool {
         else {
             return false;
         };
+        // Claim the authenticated ticket before checking any answer. Concurrent
+        // submissions must never reach separate workers for the same puzzle.
+        match consume_once(worker, &body.ticket, now) {
+            replay::Result::Accepted => {}
+            replay::Result::Reused => {
+                record_funnel(
+                    worker,
+                    "botfilter.challenge_failed",
+                    &flow,
+                    Some("reused_ticket"),
+                );
+                respond(
+                    request,
+                    HTTPStatus::FORBIDDEN,
+                    "application/json",
+                    br#"{"ok":false}"#,
+                );
+                return true;
+            }
+            replay::Result::Full => {
+                record_funnel(
+                    worker,
+                    "botfilter.challenge_unavailable",
+                    &flow,
+                    Some("replay_ledger_full"),
+                );
+                return false;
+            }
+        }
         if !decision.accepts_browser_check() {
-            consume_once(worker, &body.ticket, now);
             record_funnel(
                 worker,
                 "botfilter.challenge_denied",
@@ -1319,18 +1344,15 @@ unsafe extern "C" fn verify_in_background(data: *mut c_void, _: *mut ngx_log_t) 
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs());
     job.result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        job.verifier
-            .verify(
-                &job.body.ticket,
-                &job.user_agent,
-                &job.body.points,
-                &job.body.solution,
-                now,
-            )
-            .ok()
+        job.verifier.verify(
+            &job.body.ticket,
+            &job.user_agent,
+            &job.body.points,
+            &job.body.solution,
+            now,
+        )
     }))
-    .ok()
-    .flatten();
+    .ok();
 }
 
 unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
@@ -1356,44 +1378,7 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
         }
     }
     let request = unsafe { http::Request::from_ngx_http_request(raw) };
-    if let Some(session) = job.result.as_ref() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs());
-        let result = WORKER.with(|worker| {
-            worker
-                .borrow()
-                .as_ref()
-                .map_or(replay::Result::Full, |worker| {
-                    consume_once(worker, &job.body.ticket, now)
-                })
-        });
-        match result {
-            replay::Result::Accepted => {}
-            replay::Result::Reused => {
-                record("botfilter.challenge_failed", Some("reused_ticket"));
-                respond(
-                    request,
-                    HTTPStatus::FORBIDDEN,
-                    "application/json",
-                    br#"{"ok":false}"#,
-                );
-                return;
-            }
-            replay::Result::Full => {
-                record(
-                    "botfilter.challenge_unavailable",
-                    Some("replay_ledger_full"),
-                );
-                respond(
-                    request,
-                    HTTPStatus::SERVICE_UNAVAILABLE,
-                    "application/json",
-                    br#"{"ok":false}"#,
-                );
-                return;
-            }
-        }
+    if let Some(Ok(session)) = job.result.as_ref() {
         if !set_session_cookie(request, &job.cookie_name, &job.cookie_domain, session) {
             record(
                 "botfilter.challenge_unavailable",
@@ -1413,11 +1398,19 @@ unsafe extern "C" fn verification_done(event: *mut ngx_event_t) {
         );
     } else {
         record("botfilter.challenge_failed", Some("verification_rejected"));
+        let retry = job
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().err())
+            .filter(|err| err.is::<crate::token::IncorrectSelection>())
+            .and_then(|_| job.flow.next_attempt())
+            .and_then(|next| job.verifier.seal_flow(&next).ok());
+        let body = serde_json::json!({"ok":false,"retry_flow":retry});
         respond(
             request,
             HTTPStatus::FORBIDDEN,
             "application/json",
-            br#"{"ok":false}"#,
+            body.to_string().as_bytes(),
         );
     }
 }
@@ -1490,6 +1483,9 @@ fn respond(
     content_type: &str,
     body: &[u8],
 ) -> Status {
+    if content_type.starts_with("text/html") && body.len() > crate::pages::HTML_BUDGET {
+        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+    }
     request.set_status(status);
     request.set_content_length_n(body.len());
     let pool = request.pool();

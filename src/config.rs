@@ -75,7 +75,6 @@ pub struct Config {
     pub captcha_workers: usize,
     pub captcha_retry_attempts: u8,
     pub captcha_retry_ms: u64,
-    pub captcha_labels: Vec<String>,
     pub captcha_layout: CaptchaLayout,
     pub altcha_cost: u32,
     pub altcha_key_prefix: String,

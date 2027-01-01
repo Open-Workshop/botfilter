@@ -1,12 +1,13 @@
 <!doctype html>
 <html lang="{{i:lang}}">
 <meta charset=utf-8>
+<link rel=icon href="data:,">
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>{{i:title}}</title>
 <style>
 :root{color-scheme:light dark}
 body{font:16px/1.4 system-ui;margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:light-dark(#f5f6f8,#151619)}
-main{width:min(300px,100% - 64px);padding:24px;border:1px solid #8994a43d;border-radius:18px;background:light-dark(white,#202226)}
+main{width:min(300px,100% - 42px);padding:clamp(12px,50vw - 160px,24px);border:1px solid #8994a43d;border-radius:18px;background:light-dark(white,#202226)}
 h1{font-size:21px;margin:0 0 8px}
 p{font-size:15px;opacity:.8;margin:0}
 img{display:block;max-width:100%;margin:auto;border-radius:7px;user-select:none}
@@ -21,7 +22,6 @@ button:enabled:hover{filter:brightness(.85);box-shadow:inset 0 0 0 1px}
 [role]:not(:empty){text-align:center}
 section:not([hidden])+p:not(:empty){margin-top:12px}
 </style>
-<script src="{{BOTFILTER_PREFIX}}/challenge.js" data-bindings="{{BOTFILTER_BINDINGS}}" data-flow="{{BOTFILTER_FLOW}}" defer></script>
 <main data-error="{{i:error}}" data-busy="{{i:busy}}" data-retry="{{i:retry}}" data-denied="{{i:denied}}" data-again="{{i:again}}">
 <section hidden>
 <h1>{{i:title}}</h1>
@@ -36,3 +36,4 @@ section:not([hidden])+p:not(:empty){margin-top:12px}
 </footer></section>
 <noscript><style>p{display:none}</style>{{i:js}}</noscript>
 </main>
+<script data-base="{{BOTFILTER_PREFIX}}/" data-bindings="{{BOTFILTER_BINDINGS}}" data-flow="{{BOTFILTER_FLOW}}">{{BOTFILTER_SCRIPT}}</script>

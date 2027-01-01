@@ -280,8 +280,12 @@ http {{
             raise AssertionError("inconsistent navigation headers were not passed to policy")
         except urllib.error.HTTPError as error:
             assert error.code == 403
-        with urllib.request.urlopen(base + "/__botfilter/challenge.js", timeout=2) as response:
-            assert len(response.read()) > 1000
+        for lang in ['ru','zh','en']:
+            for headers in [probe, clean]:
+                html = forbidden(urllib.request.Request(base + "/", headers={**headers, "Accept-Language": lang}))
+                assert '<script data-base=' in html and '<script src=' not in html
+                assert len(html.encode()) <= 12 * 1024
+                print(lang, 'captcha' if 'data-flow' in html else 'browser', len(html.encode()))
         ua = "Firefox/140.0"
         def new_flow():
             page = forbidden(urllib.request.Request(base + "/mod/1", headers={**referred, "User-Agent": ua}))

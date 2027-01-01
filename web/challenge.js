@@ -2,8 +2,7 @@ import { browserSignals } from './browser-signals.js';
 import { solve } from './altcha.js';
 
 const script = document.currentScript;
-const endpoint = new URL('.', script.src);
-const flow = script.dataset.flow || '';
+const endpoint = new URL(script.dataset.base, location.origin);
 const [promptId, frameId, imageId, statusId, buttonId, resetId, markerClass] = (script.dataset.bindings || '').split(' ');
 const status = document.getElementById(statusId);
 const image = document.getElementById(imageId);
@@ -12,17 +11,19 @@ const prompt = document.getElementById(promptId);
 const button = document.getElementById(buttonId);
 const reset = document.getElementById(resetId);
 const main = document.querySelector('main');
+const sections = main.querySelectorAll('section');
 const text = main.dataset;
 const choices = [];
 const markers = [];
 let ticket;
 let solution;
 let returnTo;
+let clickCount;
 
 function show(message) { status.textContent = message; }
 function update() {
   reset.disabled = !choices.length;
-  button.disabled = !ticket || !solution || reset.disabled;
+  button.disabled = !ticket || !solution || choices.length !== clickCount;
 }
 
 function denied() {
@@ -34,7 +35,7 @@ function denied() {
 
 async function reportVisibleTask() {
   await Promise.all([image.decode(), prompt.decode()]);
-  document.querySelectorAll('main > section[hidden]').forEach(section => { section.hidden = false; });
+  sections.forEach(section => { section.hidden = false; });
   function report() {
     if (document.visibilityState !== 'visible') return;
     document.removeEventListener('visibilitychange', report);
@@ -44,7 +45,7 @@ async function reportVisibleTask() {
   report();
 }
 
-async function getChallenge(url) {
+async function getChallenge(url, flow) {
   let retries;
   for (;;) {
     const response = await fetch(url, { headers: {
@@ -64,7 +65,7 @@ async function getChallenge(url) {
 
 image.addEventListener('click', event => {
   const box = image.getBoundingClientRect();
-  if (!ticket || !box.width || !box.height || choices.length >= 16) return;
+  if (!ticket || !box.width || !box.height || choices.length >= clickCount) return;
   choices.push({
     x: Math.floor((event.clientX - box.left) * image.naturalWidth / box.width),
     y: Math.floor((event.clientY - box.top) * image.naturalHeight / box.height),
@@ -80,7 +81,13 @@ image.addEventListener('click', event => {
   update();
 });
 
-reset.addEventListener('click', () => { choices.length = 0; markers.splice(0).forEach(marker => marker.remove()); show(''); update(); });
+function clearChoices() {
+  choices.length = 0;
+  markers.splice(0).forEach(marker => marker.remove());
+  show('');
+  update();
+}
+reset.addEventListener('click', clearChoices);
 
 button.addEventListener('click', async () => {
   button.disabled = reset.disabled = true;
@@ -95,35 +102,36 @@ button.addEventListener('click', async () => {
         browser_signals: browserSignals() }),
     });
     if (response.status === 403) {
-      if ((await response.json()).error === 'denied') return denied();
-      ticket = submitted;
-      update();
-      show(text.again);
-      return;
+      const { error, retry_flow } = await response.json();
+      if (error === 'denied') return denied();
+      clearChoices();
+      solution = undefined;
+      sections.forEach(section => { section.hidden = true; });
+      if (!retry_flow) return show(text.retry);
+      show(text.busy);
+      return prepare(retry_flow, true);
     }
     if (!response.ok) throw new Error();
     if (returnTo) window.location.replace(returnTo);
     else window.location.reload();
   } catch {
-    ticket = submitted;
     show(text.error);
-    update();
   }
 });
 
-async function prepare() {
+async function prepare(flow, retry = false) {
   try {
     const challengeUrl = new URL('challenge', endpoint);
     if (window.location.pathname === new URL('page', endpoint).pathname) {
       const returnToken = new URLSearchParams(window.location.search).get('return_token');
       if (returnToken) challengeUrl.searchParams.set('return_token', returnToken);
     }
-    const response = await getChallenge(challengeUrl);
+    const response = await getChallenge(challengeUrl, flow);
     if (!response) return show(text.retry);
     if (response.status === 403) return denied();
     if (!response.ok) throw new Error();
     const challenge = await response.json();
-    ticket = challenge.ticket;
+    clickCount = challenge.click_count;
     if (challenge.return_to) {
       const destination = new URL(challenge.return_to);
       if (destination.protocol !== 'https:') throw new Error();
@@ -131,11 +139,12 @@ async function prepare() {
     }
     image.src = challenge.image_data_url;
     prompt.src = challenge.prompt_data_url;
+    ticket = challenge.ticket;
     await reportVisibleTask();
-    show('');
+    show(retry ? text.again : '');
     solution = await solve(challenge.altcha);
     if (!solution) throw new Error();
     update();
   } catch { ticket = undefined; show(text.error); }
 }
-prepare();
+prepare(script.dataset.flow);

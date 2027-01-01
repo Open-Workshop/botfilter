@@ -9,9 +9,10 @@ use caprs::{
     image::{Rgba, RgbaImage},
 };
 use crossbeam_channel::{Receiver, bounded};
-use image_webp::{ColorType, EncoderParams, WebPEncoder};
 use rand::Rng;
 use serde::Deserialize;
+
+use crate::pictograms;
 
 /// Layout and difficulty are explicit so operators can tune generation cost.
 #[derive(Clone, Debug, Deserialize)]
@@ -43,6 +44,10 @@ impl CaptchaLayout {
             self.prompt_count[1] <= self.symbol_count[0],
             "prompt count exceeds available symbols"
         );
+        ensure!(
+            self.hint_size[0] / self.prompt_count[1] >= 24,
+            "not enough space for each CAPTCHA clue"
+        );
         for range in [self.symbol_size, self.hint_symbol_size] {
             ensure!(
                 range[0] >= 8 && range[0] <= range[1] && range[1] <= 128,
@@ -51,7 +56,11 @@ impl CaptchaLayout {
         }
         // caprs marks Options non-exhaustive, so start with its visual style
         // and override every operational layout and difficulty parameter.
-        let mut options = click::Options::default();
+        let mut options = click::Options::for_shapes();
+        options.angles = vec![-28..=-6, 6..=28];
+        options.shadow = None;
+        options.noise.circles = 0;
+        options.noise.lines = 0;
         options.image_size = caprs::Size::new(self.image_size[0], self.image_size[1]);
         options.thumbnail_size = caprs::Size::new(self.hint_size[0], self.hint_size[1]);
         options.symbol_count = self.symbol_count[0]..=self.symbol_count[1];
@@ -69,21 +78,8 @@ pub struct PreparedCaptcha {
     pub answer: Answer,
 }
 
-fn alphabet(labels: Vec<String>) -> anyhow::Result<click::Symbols> {
-    // Only the rendered pixels leave the server. caprs chooses a compatible
-    // face for each label before it computes the final click rectangle.
-    Ok(click::Symbols::Text {
-        labels,
-        fonts: vec![
-            click::Font::bundled()?,
-            click::Font::from_bytes(include_bytes!("../assets/fonts/DejaVuSansMono-Bold.ttf"))?,
-            click::Font::from_bytes(include_bytes!("../assets/fonts/DejaVuSerif.ttf"))?,
-        ],
-    })
-}
-
-// Draw a few irregular bands behind the glyphs. A small palette keeps the
-// lossless image compact. No target coordinates are used to draw the pattern.
+// Draw a few irregular bands behind the icons. A small palette keeps the
+// PNG compact. No target coordinates are used to draw the pattern.
 fn backdrop([width, height]: [u32; 2], rng: &mut impl Rng) -> RgbaImage {
     let mut image = RgbaImage::from_pixel(width, height, Rgba([40, 50, 67, 255]));
     let colors = [[55, 70, 88], [56, 62, 88], [42, 68, 78], [66, 76, 95]];
@@ -108,16 +104,24 @@ fn backdrop([width, height]: [u32; 2], rng: &mut impl Rng) -> RgbaImage {
     image
 }
 
-fn webp(image: &caprs::Image) -> anyhow::Result<String> {
-    let pixels = image.pixels();
+fn png(pixels: &RgbaImage) -> anyhow::Result<String> {
     let mut bytes = Vec::new();
-    let mut encoder = WebPEncoder::new(&mut bytes);
-    // Flat colors and sparse glyphs compress better without prediction.
-    let mut params = EncoderParams::default();
-    params.use_predictor_transform = false;
-    encoder.set_params(params);
-    encoder.encode(pixels, pixels.width(), pixels.height(), ColorType::Rgba8)?;
-    let mut url = String::from("data:image/webp;base64,");
+
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, pixels.width(), pixels.height());
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_filter(png::Filter::NoFilter);
+        // The two canvases are opaque. Use 16 levels per channel to retain
+        // smooth edges without paying for many near-identical blend colors.
+        let rgb: Vec<u8> = pixels
+            .pixels()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .map(|v| v & 0xf0)
+            .collect();
+        encoder.write_header()?.write_image_data(&rgb)?;
+    }
+    let mut url = String::from("data:image/png;base64,");
     STANDARD.encode_string(bytes, &mut url);
     Ok(url)
 }
@@ -126,56 +130,44 @@ pub struct CaptchaPool {
     receiver: Receiver<PreparedCaptcha>,
 }
 
-fn prepare(
-    options: &click::Options,
-    symbols: &click::Symbols,
-    rng: &mut impl Rng,
-) -> anyhow::Result<PreparedCaptcha> {
+fn prepare(options: &click::Options, rng: &mut impl Rng) -> anyhow::Result<PreparedCaptcha> {
     let size = options.image_size;
     let background = backdrop([size.width, size.height], rng);
-    let generator = click::Captcha::new(options.clone(), symbols.clone())?
+    let generator = click::Captcha::new(options.clone(), pictograms::symbols(rng))?
         .with_backgrounds(click::Backgrounds::new(vec![background], vec![]))?;
     let (images, answer) = generator.generate()?.into_parts();
     Ok(PreparedCaptcha {
-        image_data_url: webp(images.master())?,
-        prompt_data_url: webp(images.prompt())?,
+        image_data_url: png(images.master().pixels())?,
+        prompt_data_url: png(&pictograms::hint(options, &answer, rng))?,
         answer,
     })
 }
 
 impl CaptchaPool {
-    pub fn validate(labels: &[String], layout: &CaptchaLayout) -> anyhow::Result<()> {
-        click::Captcha::new(layout.options()?, alphabet(labels.to_vec())?)?;
+    pub fn validate(layout: &CaptchaLayout) -> anyhow::Result<()> {
+        click::Captcha::new(layout.options()?, pictograms::symbols(&mut rand::rng()))?;
         Ok(())
     }
 
     /// Create after the NGINX worker has forked, never in the master process.
-    pub fn start(
-        capacity: usize,
-        workers: usize,
-        labels: Vec<String>,
-        layout: &CaptchaLayout,
-    ) -> anyhow::Result<Self> {
+    pub fn start(capacity: usize, workers: usize, layout: &CaptchaLayout) -> anyhow::Result<Self> {
         ensure!(
             (1..=1024).contains(&capacity),
             "invalid CAPTCHA pool capacity"
         );
         ensure!((1..=16).contains(&workers), "invalid CAPTCHA worker count");
-        let symbols = alphabet(labels)?;
-        // Validate configuration before any worker is started.
-        click::Captcha::new(layout.options()?, symbols.clone())?;
+        Self::validate(layout)?;
         let (sender, receiver) = bounded(capacity);
         for index in 0..workers {
             let sender = sender.clone();
             let options = layout.options()?;
-            let symbols = symbols.clone();
             thread::Builder::new()
                 .name(format!("botfilter-captcha-{index}"))
                 .spawn(move || {
                     let mut rng = rand::rng();
                     loop {
                         // Fail closed on generation errors rather than spin and burn CPU.
-                        let Ok(prepared) = prepare(&options, &symbols, &mut rng) else {
+                        let Ok(prepared) = prepare(&options, &mut rng) else {
                             break;
                         };
                         if sender.send(prepared).is_err() {
@@ -205,16 +197,15 @@ mod tests {
 
     #[test]
     fn prepares_once_and_checks_expected_clicks() {
-        let labels = "ABCDEFGHJKLM".chars().map(|c| c.to_string()).collect();
         let layout = CaptchaLayout {
             image_size: [300, 220],
             hint_size: [150, 40],
-            symbol_count: [6, 7],
-            prompt_count: [2, 4],
-            symbol_size: [26, 32],
-            hint_symbol_size: [22, 28],
+            symbol_count: [8, 8],
+            prompt_count: [4, 4],
+            symbol_size: [36, 42],
+            hint_symbol_size: [26, 30],
         };
-        let pool = CaptchaPool::start(1, 1, labels, &layout).unwrap();
+        let pool = CaptchaPool::start(1, 1, &layout).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let prepared = loop {
             if let Some(item) = pool.try_take() {
@@ -228,12 +219,14 @@ mod tests {
             (&prepared.prompt_data_url, layout.hint_size),
         ] {
             let bytes = STANDARD
-                .decode(url.strip_prefix("data:image/webp;base64,").unwrap())
+                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
                 .unwrap();
-            let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).unwrap();
-            assert_eq!(decoder.dimensions(), size.into());
-            let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
-            decoder.read_image(&mut pixels).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let frame = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!([frame.width, frame.height], size);
         }
         let clicks: Vec<_> = prepared
             .answer
@@ -243,6 +236,11 @@ mod tests {
             .collect();
         assert!(prepared.answer.verify(&clicks, 0));
         assert!(!prepared.answer.verify(&[], 0));
+        assert!(!prepared.answer.verify(&clicks[..3], 0));
+        assert!(!prepared.answer.verify(&[clicks[0]; 4], 0));
+        let mut reordered = clicks;
+        reordered.swap(0, 1);
+        assert!(!prepared.answer.verify(&reordered, 0));
     }
 
     #[test]
@@ -252,8 +250,8 @@ mod tests {
             hint_size: [150, 40],
             symbol_count: [2, 4],
             prompt_count: [3, 5],
-            symbol_size: [26, 32],
-            hint_symbol_size: [22, 28],
+            symbol_size: [36, 42],
+            hint_symbol_size: [26, 30],
         };
         assert!(layout.options().is_err());
     }

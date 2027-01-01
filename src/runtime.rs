@@ -43,6 +43,7 @@ pub struct Incoming<'a> {
 
 #[derive(Serialize)]
 pub struct ChallengeResponse {
+    pub click_count: usize,
     pub ticket: String,
     pub altcha: altcha::Challenge,
     pub image_data_url: String,
@@ -55,7 +56,6 @@ pub struct Runtime {
     config: Config,
     pub challenge_html: Page,
     pub denied_html: Page,
-    pub browser_script: Arc<[u8]>,
     pub browser_check_html: Page,
     pub browser_check_script: Arc<[u8]>,
     policy: Policy,
@@ -72,7 +72,6 @@ pub struct PreparedRuntime {
     policy_source: String,
     challenge_html: Page,
     denied_html: Page,
-    browser_script: Arc<[u8]>,
     browser_check_html: Page,
     browser_check_script: Arc<[u8]>,
     key: [u8; 32],
@@ -116,7 +115,7 @@ impl PreparedRuntime {
             config.api_prefixes.clone(),
         )
         .map_err(|error| anyhow::anyhow!("Lua policy initialization: {error}"))?;
-        CaptchaPool::validate(&config.captcha_labels, &config.captcha_layout)?;
+        CaptchaPool::validate(&config.captcha_layout)?;
         let browser_check_script = if config.node_mode == NodeMode::Validator
             || config.enforcement_mode == EnforcementMode::Observe
         {
@@ -124,13 +123,29 @@ impl PreparedRuntime {
         } else {
             crate::browser_check::prepare_script(&config, &browser_check_source)?
         };
+        let challenge_html = Page::scripted(&challenge_html, &browser_script)?;
+        let browser_check_html = Page::scripted(&browser_check_html, &browser_check_script)?;
+        let denied_html = Page::new(&denied_html)?;
+        for language in ["ru", "en", "zh"] {
+            let lang = Some(language);
+            // Reserve room for the encrypted per-request context and element names.
+            let reserve = "x".repeat(1536);
+            ensure!(
+                challenge_page::render(challenge_html.select(lang), &reserve)?.len()
+                    <= crate::pages::HTML_BUDGET
+                    && crate::browser_check::render(browser_check_html.select(lang), &reserve)
+                        .len()
+                        <= crate::pages::HTML_BUDGET
+                    && denied_html.select(lang).len() <= crate::pages::HTML_BUDGET,
+                "localized page with ticket exceeds single-flight budget"
+            );
+        }
         Ok(Self {
             config,
             policy_source,
-            challenge_html: Page::new(&challenge_html)?,
-            denied_html: Page::new(&denied_html)?,
-            browser_script: browser_script.into(),
-            browser_check_html: Page::new(&browser_check_html)?,
+            challenge_html,
+            denied_html,
+            browser_check_html,
             browser_check_script: browser_check_script.into(),
             key,
             geo,
@@ -179,7 +194,6 @@ impl Runtime {
             Some(CaptchaPool::start(
                 config.captcha_pool_size,
                 config.captcha_workers,
-                config.captcha_labels.clone(),
                 &config.captcha_layout,
             )?)
         };
@@ -191,7 +205,6 @@ impl Runtime {
             config,
             challenge_html: prepared.challenge_html.clone(),
             denied_html: prepared.denied_html.clone(),
-            browser_script: prepared.browser_script.clone(),
             browser_check_html: prepared.browser_check_html.clone(),
             browser_check_script: prepared.browser_check_script.clone(),
             policy,
@@ -443,10 +456,12 @@ impl Runtime {
         let Some(prepared) = pool.try_take() else {
             return Ok(None);
         };
+        let click_count = prepared.answer.targets().len();
         let (ticket, altcha) = self
             .tokens
             .challenge(user_agent, prepared.answer, now, flow)?;
         Ok(Some(ChallengeResponse {
+            click_count,
             ticket,
             altcha,
             image_data_url: prepared.image_data_url,

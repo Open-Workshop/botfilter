@@ -6,7 +6,34 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Page(Arc<[String; 3]>);
 
+// Target one IW10 flight even without compression, leaving room for headers
+// and TLS. The negotiated MSS and the path can still limit the actual flight.
+pub const HTML_BUDGET: usize = 12 * 1024;
+
 impl Page {
+    pub fn scripted(template: &str, script: &[u8]) -> anyhow::Result<Self> {
+        let script = std::str::from_utf8(script)?;
+        ensure!(
+            template.matches("{{BOTFILTER_SCRIPT}}").count() == 1,
+            "expected one inline script"
+        );
+        ensure!(
+            !script.to_ascii_lowercase().contains("</script") && !script.contains("{{BOTFILTER_"),
+            "unsafe inline script"
+        );
+        // Localize and trim HTML before inserting the script, never rewrite JS.
+        let page = Self::new(template)?;
+        let pages = page
+            .0
+            .each_ref()
+            .map(|html| html.replace("{{BOTFILTER_SCRIPT}}", script));
+        ensure!(
+            pages.iter().all(|html| html.len() <= HTML_BUDGET),
+            "antibot page exceeds single-flight budget"
+        );
+        Ok(Self(Arc::new(pages)))
+    }
+
     pub fn new(template: &str) -> anyhow::Result<Self> {
         let mut pages =
             std::array::from_fn(|_| template.lines().map(str::trim).collect::<String>());
@@ -122,15 +149,15 @@ const TEXT: &[(&str, [&str; 3])] = &[
     (
         "instruction",
         [
-            "Select the symbols in the image in the order shown below.",
-            "Нажмите на символы на картинке в указанном порядке.",
-            "请按下方所示顺序点击大图中的字符。",
+            "Tap the objects in the order shown.",
+            "Нажмите на предметы в том порядке, в котором они показаны в подсказке.",
+            "请按提示从左到右的顺序点击大图中的物品。",
         ],
     ),
-    ("order", ["Symbol order", "Порядок символов", "字符顺序"]),
+    ("order", ["Object order", "Порядок нажатий", "点击顺序"]),
     (
         "image",
-        ["Select symbols here", "Поле с символами", "字符选择区"],
+        ["Select objects here", "Поле с предметами", "物品选择区"],
     ),
     ("submit", ["Verify", "Проверить", "验证"]),
     ("reset", ["Reset", "Сбросить", "重置"]),
@@ -138,9 +165,9 @@ const TEXT: &[(&str, [&str; 3])] = &[
     (
         "again",
         [
-            "Check the order and try again.",
-            "Проверьте порядок и попробуйте ещё раз.",
-            "请检查字符顺序后重试。",
+            "Incorrect. Try this new puzzle.",
+            "Ответ неверный. Попробуйте новое задание.",
+            "回答有误，请尝试新题目。",
         ],
     ),
     (
@@ -168,6 +195,15 @@ mod tests {
         ] {
             assert_eq!(language(header), expected);
         }
+    }
+
+    #[test]
+    fn inline_script_is_bounded_and_not_interpreted_as_html() {
+        let template = "<script>{{BOTFILTER_SCRIPT}}</script>";
+        assert!(Page::scripted(template, b"</ScRiPt>").is_err());
+        assert!(Page::scripted(template, &vec![b'x'; HTML_BUDGET]).is_err());
+        let page = Page::scripted(template, b"// note\nrun()").unwrap();
+        assert_eq!(page.select(None), "<script>// note\nrun()</script>");
     }
 
     #[test]

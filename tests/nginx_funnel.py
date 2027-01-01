@@ -82,24 +82,39 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         flow = match.group(1).decode()
         assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 403
         signals = {'webdriver': False, 'languages': 2, 'screen_width': 1600, 'screen_height': 1600}
-        for _ in range(100):
-            status, _, body = request(base, '/__botfilter/challenge', headers={'X-Botfilter-Flow': flow, 'X-Botfilter-Signals': json.dumps(signals)})
-            if status == 200: break
-            assert status == 503
-            time.sleep(.05)
-        assert status == 200
-        challenge = json.loads(body)
-        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']})[0] == 204
-        points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
-        solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
-        body = {'ticket': challenge['ticket'], 'points': [{'x': 65535, 'y': 65535}], 'solution': solution, 'browser_signals': signals}
-        status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-        assert status == 403
-        body['points'] = points
-        status, headers, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        def issue(token):
+            headers = {'X-Botfilter-Flow': token, 'X-Botfilter-Signals': json.dumps(signals)}
+            for _ in range(100):
+                status, _, raw = request(base, '/__botfilter/challenge', headers=headers)
+                if status == 200: break
+                assert status == 503
+                time.sleep(.05)
+            assert status == 200
+            assert request(base, '/__botfilter/challenge', headers=headers)[0] == 403
+            challenge = json.loads(raw)
+            assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']})[0] == 204
+            points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
+            assert len(points) == challenge['click_count'] == 4
+            solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
+            return dict(ticket=challenge['ticket'], points=points, solution=solution, browser_signals=signals)
+
+        def verify(body):
+            return request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+
+        def reject(body):
+            status, headers, raw = verify(dict(body, points=list(reversed(body['points']))))
+            assert status == 403 and 'Set-Cookie' not in headers
+            # Even a correct answer cannot be submitted after a mistake.
+            status, headers, replay = verify(body)
+            assert status == 403 and 'Set-Cookie' not in headers and not json.loads(replay).get('retry_flow')
+            return json.loads(raw)['retry_flow']
+
+        first = issue(flow)
+        second = issue(reject(first))
+        assert first['ticket'] != second['ticket']
+        status, headers, _ = verify(second)
         assert status == 200 and 'Set-Cookie' in headers
-        status, _, _ = request(base, '/__botfilter/verify', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-        assert status == 403
+        assert verify(second)[0] == 403
         status, _, abandoned_page = request(base, '/mod/2')
         assert status == 403 and b'data-flow=' in abandoned_page
         first_names = re.search(rb'data-bindings="([A-Za-z0-9_ -]+)"', page).group(1).split()
@@ -119,7 +134,15 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         for kind in kinds: assert any(e['event'] == 'botfilter.' + kind for e in linked), (kind, linked)
         assert all(e['reason'] == 'risk_test' and e['origin_method'] == 'GET' for e in linked)
         assert len({e['flow_id'] for e in observed if e['event'] == 'botfilter.challenge_offered'}) == 2
-        assert challenge['ticket'] not in json.dumps(observed) and flow not in json.dumps(observed)
+        assert all(t['ticket'] not in json.dumps(observed) for t in (first, second)) and flow not in json.dumps(observed)
+        limit_flow = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', request(base, '/mod/3')[2]).group(1).decode()
+        for _ in range(3):
+            assert limit_flow
+            limit_flow = reject(issue(limit_flow))
+        assert limit_flow is None
+        invalid = issue(re.search(rb'data-flow="([A-Za-z0-9_-]+)"', request(base, '/mod/4')[2]).group(1).decode())
+        invalid['solution'] = first['solution']
+        assert reject(invalid) is None
         print('CAPTCHA offered/viewed/issued/failed/passed events correlate; incomplete flow stays distinct')
     finally:
         process.terminate()

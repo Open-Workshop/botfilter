@@ -166,7 +166,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             assert "Проверим, что вы человек" in response.read().decode()
         token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["return_token"][0]
         challenge_url = issuer + "/__botfilter/challenge?" + urllib.parse.urlencode({"return_token": token})
-        signals = {'X-Botfilter-Signals': json.dumps(unusual_screen)}
+        signals = {'X-Botfilter-Signals': json.dumps(unusual_screen), 'X-Botfilter-Flow': context.group(1)}
         try:
             open_url(challenge_url, headers=signals.copy())
             raise AssertionError("automatic flow issued a CAPTCHA without escalation")

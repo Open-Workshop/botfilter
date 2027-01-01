@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="{{i:lang}}">
 <meta charset=utf-8>
+<link rel=icon href="data:,">
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>{{i:check}}</title>
 <style>
@@ -14,9 +15,9 @@ i{display:block;margin:0 auto 1.3em;width:2em;height:2em;border:3px solid #8994a
 @media(prefers-reduced-motion){i{animation:none}}
 </style>
 <noscript><style>i,p{display:none}</style></noscript>
-<script src="{{BOTFILTER_PREFIX}}/browser-check.js" data-ticket="{{BOTFILTER_TICKET}}" defer></script>
 <main data-error="{{i:error}}" data-cookies="{{i:cookies}}" data-denied="{{i:denied}}">
 <i></i><h1>{{i:check}}</h1>
 <p role=status>{{i:wait}}</p>
 <noscript>{{i:js}}</noscript>
 </main>
+<script data-base="{{BOTFILTER_PREFIX}}/" data-ticket="{{BOTFILTER_TICKET}}">{{BOTFILTER_SCRIPT}}</script>

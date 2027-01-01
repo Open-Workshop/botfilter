@@ -25,6 +25,12 @@ const BROWSER_RESULT_AAD: &[u8] = b"botfilter/browser-result/v1";
 const BACKGROUND_AAD: &[u8] = b"botfilter/background/v1";
 pub const BACKGROUND_SECONDS: u64 = 300;
 const MAX_TOKEN_LEN: usize = 16_384;
+const MAX_CAPTCHA_ATTEMPTS: u8 = 3;
+
+/// Only an ordinary selection mistake earns a fresh puzzle.
+#[derive(Debug, thiserror::Error)]
+#[error("incorrect CAPTCHA selection")]
+pub struct IncorrectSelection;
 
 #[derive(Serialize, Deserialize)]
 struct Ticket {
@@ -46,6 +52,17 @@ pub struct FlowContext {
     pub issued: u64,
     user_agent: [u8; 32],
     pub browser_check: BrowserCheckContext,
+    /// Only a rejected, authenticated answer can advance this counter.
+    pub captcha_attempt: u8,
+}
+
+impl FlowContext {
+    pub fn next_attempt(&self) -> Option<Self> {
+        (self.captcha_attempt < MAX_CAPTCHA_ATTEMPTS - 1).then(|| Self {
+            captcha_attempt: self.captcha_attempt + 1,
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
@@ -197,7 +214,6 @@ impl Tokens {
         now: u64,
     ) -> anyhow::Result<String> {
         let ticket = self.read_ticket(token, user_agent, now)?;
-        ensure!(ticket.answer.verify(points, 0), "invalid CAPTCHA answer");
         ensure!(
             verify_solution(VerifySolutionOptions::new(
                 &ticket.altcha,
@@ -207,6 +223,9 @@ impl Tokens {
             .verified,
             "invalid ALTCHA solution"
         );
+        if !ticket.answer.verify(points, 0) {
+            return Err(IncorrectSelection.into());
+        }
         self.issue_session(user_agent, now)
     }
 
@@ -265,6 +284,7 @@ impl Tokens {
             .try_fill_bytes(&mut id)
             .context("secure random source unavailable")?;
         Ok(FlowContext {
+            captcha_attempt: 0,
             id: URL_SAFE_NO_PAD.encode(id),
             reason: reason.into(),
             origin_host: host.into(),
@@ -568,10 +588,7 @@ mod tests {
 
     #[test]
     fn challenge_requires_both_answers_and_sessions_are_bounded_and_bound_to_ua() {
-        let symbols = click::Symbols::Text {
-            labels: "ABCDEFGHJKLM".chars().map(|c| c.to_string()).collect(),
-            fonts: vec![click::Font::bundled().unwrap()],
-        };
+        let symbols = crate::pictograms::symbols(&mut rand::rng());
         let (_, answer) = click::Captcha::new(click::Options::default(), symbols)
             .unwrap()
             .generate()
@@ -622,7 +639,8 @@ mod tests {
         assert!(
             tokens
                 .verify(&ticket, "browser", &[], &solution, now)
-                .is_err()
+                .unwrap_err()
+                .is::<IncorrectSelection>()
         );
         assert!(
             tokens

@@ -1,7 +1,7 @@
 import { browserSignals } from './browser-signals.js';
 
 const script = document.currentScript;
-const endpoint = new URL('.', script.src);
+const endpoint = script.dataset.background ? new URL('.', script.src) : new URL(script.dataset.base, location.origin);
 
 async function backgroundCheck(id) {
   const response = await fetch(new URL('background', endpoint), {
