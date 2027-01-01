@@ -54,6 +54,47 @@ impl Page {
     }
 }
 
+/// Both variants are localized before workers start. Never interpolate Host into HTML.
+#[derive(Clone)]
+pub struct DeniedPage {
+    plain: Page,
+    api: Option<Page>,
+}
+
+impl DeniedPage {
+    pub fn new(template: &str, api_url: Option<&str>) -> anyhow::Result<Self> {
+        let (plain, help) = template
+            .split_once("{{BOTFILTER_API_HELP}}")
+            .unwrap_or((template, ""));
+        let plain_page = Page::new(plain)?;
+        let api = api_url
+            .filter(|_| !help.is_empty())
+            .map(|url| {
+                let extended = format!("{plain}{}", help.replace("{{BOTFILTER_API_URL}}", url));
+                Page::new(&extended)
+            })
+            .transpose()?;
+        for page in std::iter::once(&plain_page).chain(&api) {
+            ensure!(
+                page.0.iter().all(|html| html.len() <= HTML_BUDGET),
+                "denied page exceeds single-flight budget"
+            );
+        }
+        Ok(Self {
+            plain: plain_page,
+            api,
+        })
+    }
+
+    pub fn select(&self, language: Option<&str>, show_api: bool) -> &str {
+        self.api
+            .as_ref()
+            .filter(|_| show_api)
+            .unwrap_or(&self.plain)
+            .select(language)
+    }
+}
+
 // Keep the first supported language on ties. Ignore malformed quality values.
 fn language(header: &str) -> usize {
     let mut selected = 0;
@@ -98,6 +139,22 @@ fn language(header: &str) -> usize {
 const TEXT: &[(&str, [&str; 3])] = &[
     ("lang", ["en", "ru", "zh-Hans"]),
     ("denied", ["Access denied", "Доступ ограничен", "访问受限"]),
+    (
+        "api_intro",
+        [
+            "Building a bot? Use the ",
+            "Пишете бота? Используйте ",
+            "开发机器人？请使用",
+        ],
+    ),
+    (
+        "api_agent",
+        [
+            ". Put your bot’s name and version number in the User-Agent header.",
+            ". Укажите имя бота и номер версии в заголовке User-Agent.",
+            "，并在 User-Agent 请求头中注明机器人名称和版本号。",
+        ],
+    ),
     (
         "check",
         [
@@ -207,9 +264,43 @@ mod tests {
     }
 
     #[test]
+    fn api_help_is_localized_and_optional_without_browser_code() {
+        let html = include_str!("../templates/denied.html");
+        let page = DeniedPage::new(html, Some("/apis")).unwrap();
+        let plain = DeniedPage::new(html, None).unwrap();
+        for (lang, text) in [
+            ("ru", "Пишете бота?"),
+            ("zh", "机器人"),
+            ("en", "Building a bot?"),
+        ] {
+            let minimal = page.select(Some(lang), false);
+            assert_eq!(minimal, plain.select(Some(lang), true));
+            assert!(minimal.len() <= 400 && !minimal.contains("User-Agent"));
+            let body = page.select(Some(lang), true);
+            assert!(body.len() <= 1024 && !body.contains("{{") && body.contains(text));
+            assert!(body.contains("href=\"/apis\"") && body.contains("User-Agent"));
+            assert!(!body.contains("<script") && !body.contains("src="));
+            let example = body
+                .split_once("<code>")
+                .unwrap()
+                .1
+                .split_once("</code>")
+                .unwrap()
+                .0;
+            assert!(crate::policy::is_declared_api_bot(example));
+        }
+    }
+
+    #[test]
     fn pages_are_local_brand_free_and_bounded() {
         for (source, limit) in [
-            (include_str!("../templates/denied.html"), 400),
+            (
+                include_str!("../templates/denied.html")
+                    .split_once("{{BOTFILTER_API_HELP}}")
+                    .unwrap()
+                    .0,
+                400,
+            ),
             (include_str!("../templates/browser-check.html"), 1600),
             (include_str!("../templates/challenge.html"), 3100),
         ] {

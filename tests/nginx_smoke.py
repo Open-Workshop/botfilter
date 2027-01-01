@@ -136,6 +136,7 @@ http {{
             page = forbidden(urllib.request.Request(base + "/", headers=probe))
             assert f'lang="{tag}"' in page and heading in page, page
             assert len(page.encode()) <= 400 and "<script" not in page
+            assert 'ScrapingOWDB' not in page and '/apis' not in page
         normal = {"webdriver": False, "languages": 2, "screen_width": 1920, "screen_height": 1080}
 
         def mandatory(path, headers):

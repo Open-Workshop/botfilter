@@ -394,6 +394,25 @@ impl Config {
             .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
     }
 
+    pub fn api_help_url(&self) -> anyhow::Result<Option<String>> {
+        if !self.public_paths.iter().any(|path| path == "/apis") {
+            return Ok(None);
+        }
+        if self.node_mode == NodeMode::Standalone {
+            return Ok(Some("/apis".into()));
+        }
+        let issuer = parse_origin(&self.issuer_origin)?;
+        Ok(Some(format!(
+            "{}/apis",
+            issuer.origin().ascii_serialization()
+        )))
+    }
+
+    /// Other monitored sites on the same issuer have no workshop API.
+    pub fn show_api_help(&self, host: &str) -> bool {
+        self.cookie_domain.is_empty() || !cookie_domain_for(host, &self.cookie_domain).is_empty()
+    }
+
     pub fn is_api_host(&self, host: &str) -> bool {
         let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
         self.api_hosts
@@ -481,7 +500,6 @@ pub fn parse_origin(value: &str) -> anyhow::Result<url::Url> {
 
 /// Issuers may serve unrelated sites as well. Never widen the configured
 /// sharing boundary to their common parent or send an invalid Domain.
-#[cfg(any(feature = "nginx-module", test))]
 pub(crate) fn cookie_domain_for<'a>(host: &str, domain: &'a str) -> &'a str {
     let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
     if !domain.is_empty() && domain_covers(host, domain) {

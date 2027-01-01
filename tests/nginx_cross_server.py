@@ -101,6 +101,15 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
             else: raise RuntimeError("nginx did not start")
         with open_url(issuer + "/mod/1") as response:
             assert "Set-Cookie" not in response.headers
+        for origin in (issuer, storage):
+            try:
+                open_url(origin + "/mod/1", headers={"Sec-CH-UA": '"HeadlessChrome";v="140"'})
+                raise AssertionError("expected localized denial")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403
+                html = error.read().decode()
+                assert len(html.encode()) <= 1024 and 'Пишете бота?' in html
+                assert f'href="{issuer}/apis"' in html and 'ScrapingOWDB/MyBot/1' in html
         suspicious = {"Sec-CH-UA": '"Chromium";v="140"'}
         try:
             open_url(storage + "/mod/1?download=1", headers=suspicious)

@@ -252,6 +252,17 @@ fn bounded_channel(capacity: usize) -> (Sender<Event>, Receiver<Event>) {
     channel_bounded(capacity)
 }
 
+/// Nginx processes share stderr but not Rust's stderr lock. Format before writing
+/// so a worker cannot insert a JSON event between a diagnostic and its newline.
+pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = write_diagnostic(&mut io::stderr(), message);
+}
+
+fn write_diagnostic(writer: &mut impl Write, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let line = format!("{message}\n");
+    writer.write_all(line.as_bytes())
+}
+
 fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
@@ -398,6 +409,39 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert!(
             matches!(receiver.try_recv().unwrap(), Event::Decision(event) if event.path == "/first")
+        );
+    }
+
+    #[test]
+    fn diagnostics_share_stderr_with_json_without_fragmenting_lines() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writes::default();
+        let name = "example";
+        write_diagnostic(
+            &mut writer,
+            format_args!("botfilter crawler list loaded for {name}"),
+        )
+        .unwrap();
+        write_json_line(
+            &mut writer,
+            &serde_json::json!({"event": "botfilter.captcha_generation"}),
+        )
+        .unwrap();
+        assert_eq!(writer.0.len(), 2);
+        assert_eq!(writer.0[0], b"botfilter crawler list loaded for example\n");
+        assert_eq!(
+            writer.0[1],
+            b"{\"event\":\"botfilter.captcha_generation\"}\n"
         );
     }
 

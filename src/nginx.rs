@@ -36,7 +36,7 @@ use crate::{
     runtime::{Incoming, PreparedRuntime, Runtime},
     telemetry::{
         Context as ObservationContext, FunnelEvent, Observation, ObservationSink,
-        VerificationOutcome,
+        VerificationOutcome, diagnostic,
     },
     token::{
         BACKGROUND_SECONDS, BackgroundCheck, BackgroundState, BrowserGate, FlowContext, Tokens,
@@ -184,7 +184,9 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
         data: pool_name.as_ptr() as *mut u8,
     };
     if unsafe { ngx_thread_pool_get(cycle, &mut name) }.is_null() {
-        eprintln!("botfilter: configured verification thread pool does not exist");
+        diagnostic(format_args!(
+            "botfilter: configured verification thread pool does not exist"
+        ));
         return Status::NGX_ERROR.into();
     }
     Status::NGX_OK.into()
@@ -215,7 +217,7 @@ extern "C" fn set_config(
     match PreparedRuntime::load(&path) {
         Ok(prepared) => config.prepared = Some(prepared),
         Err(error) => {
-            eprintln!("botfilter configuration failed: {error:#}");
+            diagnostic(format_args!("botfilter configuration failed: {error:#}"));
             return ngx::core::NGX_CONF_ERROR;
         }
     }
@@ -248,7 +250,9 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     ) {
         Ok(sink) => Some(sink),
         Err(error) => {
-            eprintln!("botfilter telemetry initialization failed: {error}");
+            diagnostic(format_args!(
+                "botfilter telemetry initialization failed: {error}"
+            ));
             None
         }
     };
@@ -274,7 +278,9 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
             };
             let pool = unsafe { ngx_thread_pool_get(cycle, &mut name) };
             if pool.is_null() {
-                eprintln!("botfilter: configured verification thread pool does not exist");
+                diagnostic(format_args!(
+                    "botfilter: configured verification thread pool does not exist"
+                ));
                 return Status::NGX_ERROR.into();
             }
             WORKER.with(|worker| {
@@ -288,7 +294,9 @@ unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
             Status::NGX_OK.into()
         }
         Err(error) => {
-            eprintln!("botfilter worker initialization failed: {error:#}");
+            diagnostic(format_args!(
+                "botfilter worker initialization failed: {error:#}"
+            ));
             Status::NGX_ERROR.into()
         }
     }
@@ -1046,13 +1054,16 @@ fn handle(request: &mut http::Request) -> Status {
                         "text/html; charset=utf-8",
                         runtime
                             .denied_html
-                            .select(header(request, "accept-language"))
+                            .select(
+                                header(request, "accept-language"),
+                                runtime.config().show_api_help(host),
+                            )
                             .as_bytes(),
                     ),
                 }
             }
             Err(error) => {
-                eprintln!("botfilter policy error: {error:#}");
+                diagnostic(format_args!("botfilter policy error: {error:#}"));
                 HTTPStatus::INTERNAL_SERVER_ERROR.into()
             }
         }

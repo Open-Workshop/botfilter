@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::telemetry::diagnostic;
 use anyhow::{Context, ensure};
 use arc_swap::ArcSwapOption;
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
@@ -211,15 +212,17 @@ impl FeedHandle {
                                 max_age: Duration::from_secs(config.max_age_seconds),
                             })));
                             if !last_fetch_ok {
-                                eprintln!("botfilter crawler list loaded for {name}");
+                                diagnostic(format_args!(
+                                    "botfilter crawler list loaded for {name}"
+                                ));
                             }
                             last_fetch_ok = true;
                         }
                         Err(error) => {
                             last_fetch_ok = false;
-                            eprintln!(
+                            diagnostic(format_args!(
                                 "botfilter crawler list refresh failed for {name}: {error:#}"
-                            );
+                            ));
                         }
                     }
                     match receiver.recv_timeout(Duration::from_secs(config.refresh_seconds)) {
