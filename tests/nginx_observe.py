@@ -88,6 +88,48 @@ OTHER = [
 ]
 
 
+def check_ai(base, role, work):
+    routes = [(m, h, p, 403) for m, h, p in ARCHIVES]
+    routes.extend([
+        ("GET", SITE, "/mod/42", 403 if role == "validator" else 200),
+        ("HEAD", SITE, "/robots.txt", 403 if role == "validator" else 200),
+        ("GET", SITE, "/mod/42/edit", 403),
+        ("POST", SITE, "/api/catalog/translation", 403),
+        ("GET", API, "/mods", 403),
+        ("GET", "access." + SITE, "/sessions", 403),
+        ("POST", SITE, "/", 403),
+        ("GET", STORAGE, "/download/resource/mods/42/banner.jpg", 200 if role == "validator" else 403),
+        ("HEAD", STORAGE, "/download/avatar/users/1", 200 if role == "validator" else 403),
+        ("POST", STORAGE, "/transfer/prepare", 403),
+    ])
+    for method, host, path, status in routes:
+        probe = urllib.request.Request(base + path, method=method, headers={
+            "Host": host, "User-Agent": "FixtureVerified Bytespider/1.0",
+            "X-Crawler-Status": "verified", "X-Crawler-Engine": "client",
+        })
+        try:
+            response = urllib.request.urlopen(probe, timeout=5)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            assert response.status == status, (role, host, path, response.status)
+            assert "Set-Cookie" not in response.headers and "Location" not in response.headers
+            if status == 403:
+                assert b"upstream:" not in response.read()
+            elif path == "/mod/42":
+                assert response.headers["X-Crawler-Status"] == "ai"
+                assert response.headers["X-Crawler-Engine"] == "bytespider"
+                assert response.read() == b"upstream:"
+    for _ in range(100):
+        decisions = [e for e in events(work / "nginx.error.log") if e.get("crawler_status") == "ai"]
+        if len(decisions) >= len(routes):
+            break
+        time.sleep(.05)
+    assert len(decisions) == len(routes), len(decisions)
+    assert all(e.get("crawler_engine") == "bytespider" and not e.get("crawler_check_id") for e in decisions)
+    assert sum(e["reason"] == "ai_archive_denied" for e in decisions) == len(ARCHIVES)
+
+
 def check_social(base, role, work):
     for ua, engine in [
         ("Discordbot/2.0", "discord"),
@@ -196,6 +238,7 @@ def run_case(temp, upstream_port, role, mode):
     source = source.replace('api_hosts = []', 'api_hosts = ' + json.dumps(["127.0.0.1", API, "access." + SITE, STORAGE]))
     if role != "validator":
         source = source.replace('social_preview_hosts = []', 'social_preview_hosts = ' + json.dumps([SITE]))
+        source = source.replace('ai_page_hosts = []', 'ai_page_hosts = ' + json.dumps([SITE, "www." + SITE]))
     source += '''
 [[crawlers.rules]]
 name = "test_local"
@@ -324,6 +367,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 for status in ("verified", "pending"):
                     assert denied.count("crawler_archive_" + status) == len(ARCHIVES), denied
                 check_social(base, role, work)
+                check_ai(base, role, work)
                 if role != "standalone":
                     return
             if mode == "observe":

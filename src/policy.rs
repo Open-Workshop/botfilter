@@ -21,6 +21,8 @@ pub enum CrawlerStatus {
     Impersonated,
     /// Unauthenticated link preview, never a search engine or a session.
     Social,
+    /// Unauthenticated AI crawler. Only explicit guest routes are eligible.
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +55,7 @@ pub(crate) fn crawler_archive_decision(status: CrawlerStatus) -> Option<Decision
         CrawlerStatus::Verified => Some(decision(Action::Deny, "crawler_archive_verified")),
         CrawlerStatus::Pending => Some(decision(Action::Deny, "crawler_archive_pending")),
         CrawlerStatus::Social => Some(decision(Action::Deny, "social_archive_denied")),
+        CrawlerStatus::Ai => Some(decision(Action::Deny, "ai_archive_denied")),
         CrawlerStatus::NotClaimed | CrawlerStatus::Impersonated => None,
     }
 }
@@ -66,6 +69,7 @@ pub fn crawler_decision(status: CrawlerStatus) -> Option<Decision> {
         }
         // The adapter must positively select a permitted preview route.
         CrawlerStatus::Social => Some(decision(Action::Deny, "social_denied")),
+        CrawlerStatus::Ai => Some(decision(Action::Deny, "ai_denied")),
         CrawlerStatus::NotClaimed => None,
     }
 }
@@ -190,7 +194,9 @@ impl Policy {
     }
 
     pub fn decide(&self, request: &Request<'_>) -> mlua::Result<Decision> {
-        if request.has_valid_session && request.crawler != CrawlerStatus::Social {
+        if request.has_valid_session
+            && !matches!(request.crawler, CrawlerStatus::Social | CrawlerStatus::Ai)
+        {
             return Ok(decision(Action::Allow, "valid_session"));
         }
         if let Some(decision) = crawler_decision(request.crawler) {
@@ -346,7 +352,10 @@ mod tests {
     }
 
     #[test]
-    fn archive_restriction_applies_to_indexers_and_preview_agents() {
+    fn archive_restriction_applies_to_declared_and_verified_crawlers() {
+        let ai = crawler_archive_decision(CrawlerStatus::Ai).unwrap();
+        assert_eq!(ai.action, Action::Deny);
+        assert_eq!(ai.reason, "ai_archive_denied");
         assert_eq!(
             crawler_archive_decision(CrawlerStatus::Social)
                 .unwrap()

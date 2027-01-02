@@ -240,6 +240,12 @@ impl Runtime {
             || self.config.node_mode == NodeMode::Validator
     }
 
+    pub(crate) fn ai_scope(&self, host: &str) -> bool {
+        self.config.is_ai_page_host(host)
+            || self.config.is_api_host(host)
+            || self.config.node_mode == NodeMode::Validator
+    }
+
     pub fn identify_crawler(&self, incoming: &Incoming<'_>) -> CrawlerIdentity<'_> {
         // Restrict mixed claims before any search engine lookup or session exemption.
         if self.social_scope(incoming.host)
@@ -251,7 +257,45 @@ impl Runtime {
                 generation: None,
             };
         }
+        if self.ai_scope(incoming.host)
+            && let Some(engine) = crate::ai::engine(incoming.user_agent)
+        {
+            return CrawlerIdentity {
+                status: CrawlerStatus::Ai,
+                engine: Some(engine),
+                generation: None,
+            };
+        }
         self.crawlers.identify(incoming.ip, incoming.user_agent)
+    }
+
+    // A claim is not a credential. Never pass it through session, trusted-device
+    // or API exemptions. The website independently restricts the rendered data.
+    pub(crate) fn ai_decision(&self, incoming: &Incoming<'_>) -> Decision {
+        let read = matches!(incoming.method, "GET" | "HEAD");
+        let path = incoming.path;
+        let (action, reason) = if self.config.node_mode == NodeMode::Validator {
+            if read
+                && (path.starts_with("/download/resource/")
+                    || path.starts_with("/download/avatar/"))
+            {
+                (Action::Allow, "ai_image")
+            } else {
+                (Action::Deny, "ai_storage_denied")
+            }
+        } else if self.config.is_api_host(incoming.host) || self.policy.is_api_path(path) {
+            (Action::Deny, "ai_api_denied")
+        } else if read && self.config.is_ai_page_host(incoming.host) && crate::ai::public_path(path)
+        {
+            (Action::Allow, "ai_page")
+        } else {
+            (Action::Deny, "ai_denied")
+        };
+        Decision {
+            action,
+            reason: reason.into(),
+            policy_evaluated: false,
+        }
     }
 
     pub(crate) fn social_decision(&self, incoming: &Incoming<'_>) -> Decision {
@@ -290,6 +334,9 @@ impl Runtime {
         incoming: &Incoming<'_>,
         crawler: CrawlerStatus,
     ) -> Option<Decision> {
+        if crawler == CrawlerStatus::Ai {
+            return Some(self.ai_decision(incoming));
+        }
         if crawler == CrawlerStatus::Social {
             return Some(self.social_decision(incoming));
         }
@@ -574,6 +621,7 @@ mod tests {
             toml::Value::Array(vec!["site.example".into(), "api.example".into()]);
         config["api_hosts"] = toml::Value::Array(vec!["api.example".into()]);
         config["social_preview_hosts"] = toml::Value::Array(vec!["site.example".into()]);
+        config["ai_page_hosts"] = toml::Value::Array(vec!["site.example".into()]);
         for (field, path) in [
             ("policy_file", project.join("examples/policy.lua")),
             (
@@ -641,6 +689,43 @@ mod tests {
             session: None,
             now,
         };
+        let ua = "TestCrawler/1 GPTBot/1.2";
+        let valid = runtime.tokens.issue_session(ua, now).unwrap();
+        let ai = Incoming {
+            user_agent: ua,
+            session: Some(&valid),
+            ..request
+        };
+        assert_eq!(
+            runtime.identify_crawler(&ai),
+            CrawlerIdentity {
+                status: CrawlerStatus::Ai,
+                engine: Some("gptbot"),
+                generation: None
+            }
+        );
+        assert_eq!(runtime.evaluate(&ai).unwrap().reason, "ai_page");
+        for (host, method, path) in [
+            ("site.example", "POST", "/"),
+            ("api.example", "GET", "/mods"),
+            ("site.example", "GET", "/mod/1/edit"),
+            ("site.example", "GET", "/mod/1/download"),
+            ("site.example", "POST", "/api/catalog/translation"),
+            ("site.example", "GET", "/api/catalog"),
+        ] {
+            assert_eq!(
+                runtime
+                    .evaluate(&Incoming {
+                        host,
+                        method,
+                        path,
+                        ..ai
+                    })
+                    .unwrap()
+                    .action,
+                Action::Deny
+            );
+        }
         let ua = "TestCrawler/1 Discordbot/2.0";
         let valid = runtime.tokens.issue_session(ua, now).unwrap();
         let preview = Incoming {

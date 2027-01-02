@@ -1,5 +1,6 @@
 //! In-process traffic assessment and challenge handling for NGINX.
 
+mod ai;
 pub mod browser_check;
 pub mod captcha;
 pub mod challenge_page;

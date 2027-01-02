@@ -45,6 +45,8 @@ api_prefixes = ["/api"]
 api_hosts = []
 # Opt in only for sites serving metadata when X-Crawler-Status is social.
 social_preview_hosts = []
+# Only enable for upstream sites enforcing anonymous public reads for status ai.
+ai_page_hosts = []
 cors_preflight_hosts = []
 cors_preflight_origins = []
 cors_preflight_methods = []

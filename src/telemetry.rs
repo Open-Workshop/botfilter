@@ -255,7 +255,7 @@ impl ObservationSink {
 
     pub fn record(&self, mut observation: Observation, crawler: CrawlerIdentity<'_>) {
         observation.crawler_check_id = crawler.generation.map(|n| self.crawler_check_id(n));
-        if crawler.status == CrawlerStatus::Social {
+        if matches!(crawler.status, CrawlerStatus::Social | CrawlerStatus::Ai) {
             observation.crawler_status = Some(crawler.status);
             observation.crawler_engine = crawler.engine.map(str::to_owned);
         }

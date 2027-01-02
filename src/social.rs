@@ -123,10 +123,11 @@ pub(crate) fn preview_path(path: &str) -> bool {
     let Some((kind, id)) = path.strip_suffix('/').unwrap_or(path).rsplit_once('/') else {
         return false;
     };
-    matches!(kind, "/mod" | "/game" | "/modpack")
-        && !id.starts_with('0')
-        && id.bytes().all(|c| c.is_ascii_digit())
-        && id.parse::<i32>().is_ok()
+    matches!(kind, "/mod" | "/game" | "/modpack") && valid_id(id)
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.starts_with('0') && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i32>().is_ok()
 }
 
 #[cfg(test)]
