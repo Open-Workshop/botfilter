@@ -234,8 +234,54 @@ impl Runtime {
         self.evaluate_policy(incoming)
     }
 
+    pub(crate) fn social_scope(&self, host: &str) -> bool {
+        self.config.is_preview_host(host)
+            || self.config.is_api_host(host)
+            || self.config.node_mode == NodeMode::Validator
+    }
+
     pub fn identify_crawler(&self, incoming: &Incoming<'_>) -> CrawlerIdentity<'_> {
+        // Restrict mixed claims before any search engine lookup or session exemption.
+        if self.social_scope(incoming.host)
+            && let Some(engine) = crate::social::engine(incoming.user_agent)
+        {
+            return CrawlerIdentity {
+                status: CrawlerStatus::Social,
+                engine: Some(engine),
+                generation: None,
+            };
+        }
         self.crawlers.identify(incoming.ip, incoming.user_agent)
+    }
+
+    pub(crate) fn social_decision(&self, incoming: &Incoming<'_>) -> Decision {
+        let (action, reason) = if self.config.node_mode == NodeMode::Validator {
+            // JPEGs are served by the site. No direct Storage access is necessary.
+            (Action::Deny, "social_storage_denied")
+        } else if self.config.is_api_host(incoming.host) || self.policy.is_api_path(incoming.path) {
+            (Action::Deny, "social_api_denied")
+        } else if self.config.is_preview_host(incoming.host)
+            && matches!(incoming.method, "GET" | "HEAD")
+            && crate::social::preview_path(incoming.path)
+        {
+            (
+                Action::Allow,
+                if incoming.path == "/link-cover.jpg" {
+                    "social_cover"
+                } else if incoming.path == "/robots.txt" {
+                    "social_robots"
+                } else {
+                    "social_preview"
+                },
+            )
+        } else {
+            (Action::Deny, "social_denied")
+        };
+        Decision {
+            action,
+            reason: reason.into(),
+            policy_evaluated: false,
+        }
     }
 
     /// Fast exemptions that do not need header collection or a GeoIP lookup.
@@ -244,6 +290,9 @@ impl Runtime {
         incoming: &Incoming<'_>,
         crawler: CrawlerStatus,
     ) -> Option<Decision> {
+        if crawler == CrawlerStatus::Social {
+            return Some(self.social_decision(incoming));
+        }
         if matches!(incoming.method, "GET" | "HEAD")
             && self
                 .config
@@ -524,6 +573,7 @@ mod tests {
         config["monitored_hosts"] =
             toml::Value::Array(vec!["site.example".into(), "api.example".into()]);
         config["api_hosts"] = toml::Value::Array(vec!["api.example".into()]);
+        config["social_preview_hosts"] = toml::Value::Array(vec!["site.example".into()]);
         for (field, path) in [
             ("policy_file", project.join("examples/policy.lua")),
             (
@@ -591,6 +641,41 @@ mod tests {
             session: None,
             now,
         };
+        let ua = "TestCrawler/1 Discordbot/2.0";
+        let valid = runtime.tokens.issue_session(ua, now).unwrap();
+        let preview = Incoming {
+            user_agent: ua,
+            session: Some(&valid),
+            ..request
+        };
+        assert_eq!(
+            runtime.identify_crawler(&preview),
+            CrawlerIdentity {
+                status: CrawlerStatus::Social,
+                engine: Some("discord"),
+                generation: None
+            }
+        );
+        assert_eq!(runtime.evaluate(&preview).unwrap().reason, "social_preview");
+        for (host, method, path) in [
+            ("api.example", "GET", "/apis"),
+            ("site.example", "POST", "/"),
+            ("site.example", "GET", "/api/user"),
+            ("site.example", "GET", "/mod/1/edit"),
+        ] {
+            assert_eq!(
+                runtime
+                    .evaluate(&Incoming {
+                        host,
+                        method,
+                        path,
+                        ..preview
+                    })
+                    .unwrap()
+                    .action,
+                Action::Deny
+            );
+        }
         let crawler_session = runtime.tokens.issue_session("TestCrawler/1", now).unwrap();
         let crawler_request = Incoming {
             ip: "192.0.2.1".parse().unwrap(),

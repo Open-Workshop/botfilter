@@ -43,6 +43,8 @@ lua_memory_bytes = 2097152
 lua_instruction_limit = 50000
 api_prefixes = ["/api"]
 api_hosts = []
+# Opt in only for sites serving metadata when X-Crawler-Status is social.
+social_preview_hosts = []
 cors_preflight_hosts = []
 cors_preflight_origins = []
 cors_preflight_methods = []

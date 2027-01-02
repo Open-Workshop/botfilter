@@ -24,7 +24,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if self.path in ("/crawler", "/allow") else "text/plain")
-        if self.path in ("/crawler", "/allow"):
+        if self.path in ("/crawler", "/allow", "/mod/42"):
             for key in ("X-Crawler-Status", "X-Crawler-Engine"):
                 self.send_header(key, ",".join(self.headers.get_all(key, [])))
         self.end_headers()
@@ -88,6 +88,56 @@ OTHER = [
 ]
 
 
+def check_social(base, role, work):
+    for ua, engine in [
+        ("Discordbot/2.0", "discord"),
+        ("vkShare", "vk"),
+        ("WeChatShare/2.0", "wechat"),
+        ("QQShare/1.0", "qq"),
+        ("TelegramBot/1.0 like Linux", "telegram_or_max"),
+        ("FixtureVerified Discordbot/2.0", "discord"),
+    ]:
+        for host, method, path, status in [
+            (SITE, "GET", "/mod/42", 403 if role == "validator" else 200),
+            (SITE, "HEAD", "/link-cover.jpg", 403 if role == "validator" else 200),
+            (SITE, "GET", "/mod/42/download", 403),
+            (SITE, "GET", "/mod/42/edit", 403),
+            (SITE, "GET", "/api/account", 403),
+            (SITE, "POST", "/mod/42", 403),
+            (API, "GET", "/apis", 403),
+            ("access." + SITE, "GET", "/sessions", 403),
+            ("127.0.0.1", "GET", "/service", 403),
+            ("127.0.0.1", "OPTIONS", "/any", 403),
+            (STORAGE, "GET", "/download/archive/mods/42/builds/7", 403),
+        ]:
+            probe = urllib.request.Request(base + path, method=method, headers={
+                "Host": host, "User-Agent": ua, "X-Crawler-Status": "verified",
+                "X-Crawler-Engine": "client", "Origin": "https://site.test",
+                "Access-Control-Request-Method": "POST",
+            })
+            try:
+                response = urllib.request.urlopen(probe, timeout=5)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                assert response.status == status, (ua, role, host, path, response.status)
+                assert "Set-Cookie" not in response.headers and "Location" not in response.headers
+                if status == 403:
+                    assert response.read() == (b"" if method == "HEAD" else b'{"error":"denied"}'), (host, path, method)
+                elif method == "GET":
+                    assert response.headers["X-Crawler-Status"] == "social"
+                    assert response.headers["X-Crawler-Engine"] == engine
+    for _ in range(80):
+        decisions = [e for e in events(work / "nginx.error.log")
+                     if e.get("crawler_status") == "social"]
+        if len(decisions) >= 66:
+            break
+        time.sleep(.05)
+    assert len(decisions) == 66, len(decisions)
+    assert all(e.get("crawler_engine") and not e.get("crawler_check_id") for e in decisions)
+    assert not any(e.get("policy_evaluated") for e in decisions)
+
+
 def check_downloads(base, ua, mode):
     for method, host, path in ARCHIVES + OTHER:
         deny = mode == "enforce" and (method, host, path) in ARCHIVES
@@ -141,9 +191,11 @@ def run_case(temp, upstream_port, role, mode):
     }.items():
         source = source.replace(f'"{old}"', json.dumps(str(new)))
     source = source.replace('enforcement_mode = "enforce"', f'enforcement_mode = "{mode}"')
-    hosts = sorted({host for _, host, _ in ARCHIVES + OTHER} | {"127.0.0.1", "localhost"})
+    hosts = sorted({host for _, host, _ in ARCHIVES + OTHER} | {"127.0.0.1", "localhost", "access." + SITE})
     source = source.replace('monitored_hosts = ["example.test"]', f'monitored_hosts = {json.dumps(hosts)}')
-    source = source.replace('api_hosts = []', 'api_hosts = ["127.0.0.1"]')
+    source = source.replace('api_hosts = []', 'api_hosts = ' + json.dumps(["127.0.0.1", API, "access." + SITE, STORAGE]))
+    if role != "validator":
+        source = source.replace('social_preview_hosts = []', 'social_preview_hosts = ' + json.dumps([SITE]))
     source += '''
 [[crawlers.rules]]
 name = "test_local"
@@ -200,7 +252,10 @@ error_log "{work}/nginx.error.log" notice; pid "{work}/nginx.pid";
 events {{ worker_connections 128; }}
 http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/botfilter.toml";
   include "{ROOT / 'examples/ow-archive-requests.conf'}";
+  map $botfilter_social_engine $preview_key {{ "" ""; default $binary_remote_addr; }}
+  limit_req_zone $preview_key zone=previews:1m rate=1000r/s;
   server {{ listen 127.0.0.1:{port}; location / {{
+    limit_req zone=previews burst=500 nodelay;
     {injection}
     proxy_set_header X-Crawler-Status $botfilter_crawler_status;
     proxy_set_header X-Crawler-Engine $botfilter_crawler_engine;
@@ -268,6 +323,7 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                     time.sleep(.05)
                 for status in ("verified", "pending"):
                     assert denied.count("crawler_archive_" + status) == len(ARCHIVES), denied
+                check_social(base, role, work)
                 if role != "standalone":
                     return
             if mode == "observe":

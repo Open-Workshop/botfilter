@@ -84,6 +84,9 @@ pub struct Config {
     pub lua_instruction_limit: u32,
     pub api_prefixes: Vec<String>,
     pub api_hosts: Vec<String>,
+    /// Only hosts with an upstream that implements social preview responses.
+    #[serde(default)]
+    pub social_preview_hosts: Vec<String>,
     pub cors_preflight_hosts: Vec<String>,
     pub cors_preflight_origins: Vec<String>,
     pub cors_preflight_methods: Vec<String>,
@@ -357,6 +360,15 @@ impl Config {
                     .all(|p| p.starts_with('/') && !p.contains('?') && !p.contains('#')),
             "api_prefixes must contain absolute URL paths"
         );
+        for host in &self.social_preview_hosts {
+            ensure!(
+                self.node_mode != NodeMode::Validator
+                    && self.monitors_host(host)
+                    && !self.is_api_host(host)
+                    && !host.contains(':'),
+                "preview host must be a monitored website"
+            );
+        }
         for host in self.api_hosts.iter().chain(&self.cors_preflight_hosts) {
             ensure!(
                 self.monitored_hosts
@@ -411,6 +423,13 @@ impl Config {
     /// Other monitored sites on the same issuer have no workshop API.
     pub fn show_api_help(&self, host: &str) -> bool {
         self.cookie_domain.is_empty() || !cookie_domain_for(host, &self.cookie_domain).is_empty()
+    }
+
+    pub fn is_preview_host(&self, host: &str) -> bool {
+        let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+        self.social_preview_hosts
+            .iter()
+            .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(host))
     }
 
     pub fn is_api_host(&self, host: &str) -> bool {

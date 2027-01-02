@@ -40,6 +40,10 @@ pub struct Observation {
     user_agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     crawler_check_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crawler_status: Option<CrawlerStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crawler_engine: Option<String>,
 }
 
 pub struct Context<'a> {
@@ -93,6 +97,8 @@ impl Observation {
             path: bounded(context.path, max_bytes),
             user_agent: bounded(context.user_agent, max_bytes),
             crawler_check_id: None,
+            crawler_status: None,
+            crawler_engine: None,
         }
     }
 }
@@ -249,6 +255,10 @@ impl ObservationSink {
 
     pub fn record(&self, mut observation: Observation, crawler: CrawlerIdentity<'_>) {
         observation.crawler_check_id = crawler.generation.map(|n| self.crawler_check_id(n));
+        if crawler.status == CrawlerStatus::Social {
+            observation.crawler_status = Some(crawler.status);
+            observation.crawler_engine = crawler.engine.map(str::to_owned);
+        }
         self.record_event(Event::Decision(observation));
     }
 

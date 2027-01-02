@@ -80,6 +80,7 @@ impl HttpModule for Module {
             (ngx_string!("botfilter_crawler_engine"), 1),
             (ngx_string!("botfilter_html_head"), 2),
             (ngx_string!("botfilter_background_id"), 3),
+            (ngx_string!("botfilter_social_engine"), 4),
         ] {
             let var =
                 unsafe { ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE as _) };
@@ -346,6 +347,15 @@ unsafe extern "C" fn botfilter_variable(
     field: usize,
 ) -> ngx_int_t {
     let request = unsafe { http::Request::from_ngx_http_request(raw) };
+    if field == 4 {
+        // limit_req runs before access. This variable never authenticates the client.
+        let engine = request
+            .user_agent()
+            .and_then(|ua| ua.to_str().ok())
+            .and_then(crate::social::engine)
+            .unwrap_or("");
+        return unsafe { variable_value(value, engine.as_bytes()) };
+    }
     if field == 2 {
         // The sub_filter module evaluates its dynamic match in the response
         // header filter, before committing cookies or starting compression.
@@ -370,6 +380,7 @@ unsafe extern "C" fn botfilter_variable(
             CrawlerStatus::Pending => b"pending",
             CrawlerStatus::Verified => b"verified",
             CrawlerStatus::Impersonated => b"impersonated",
+            CrawlerStatus::Social => b"social",
         },
     };
     unsafe { variable_value(value, bytes) }
@@ -688,6 +699,12 @@ fn handle(request: &mut http::Request) -> Status {
                 .filter(|tail| tail.starts_with('/'))
                 .unwrap_or("")
         };
+        if !route.is_empty()
+            && runtime.social_scope(host)
+            && crate::social::engine(&user_agent).is_some()
+        {
+            return denied(request);
+        }
         if runtime.config().node_mode == NodeMode::Validator && !route.is_empty() {
             return HTTPStatus::NOT_FOUND.into();
         }
@@ -820,6 +837,8 @@ fn handle(request: &mut http::Request) -> Status {
             && let Some(deny) = crate::policy::crawler_archive_decision(crawler.status)
         {
             Ok(deny)
+        } else if crawler.status == CrawlerStatus::Social {
+            Ok(runtime.social_decision(&initial))
         } else if trusted {
             Ok(Decision {
                 action: Action::Allow,
@@ -899,7 +918,8 @@ fn handle(request: &mut http::Request) -> Status {
         if let Ok(decision) = &mut decision
             && decision.action != Action::Allow
         {
-            let navigation = method == "GET"
+            let navigation = crawler.status != CrawlerStatus::Social
+                && method == "GET"
                 && request.is_main()
                 && runtime.interactive_path(host, &path)
                 && header(request, "sec-fetch-dest")
