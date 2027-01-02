@@ -24,6 +24,25 @@ class FunnelReportTest(unittest.TestCase):
             for key in ['viewed', 'issued', 'awaiting_outcome', 'expired_without_success']:
                 self.assertEqual(totals[key], 0)
 
+    def test_display_retries_hidden_pages_and_silent_clients(self):
+        cases = {
+            'viewed': ['issued', 'hidden', 'pagehide', 'issued', 'viewed', 'viewed'],
+            'answer_without_view': ['issued', 'passed'],
+            'image_error': ['issued', 'image_error', 'pagehide'],
+            'hidden': ['issued', 'hidden'], 'pagehide': ['pagehide'],
+            'load_error': ['load_error'], 'report_error': ['issued', 'report_error'],
+            'report_denied': ['issued', 'report_denied'],
+            'unknown_after_issue': ['issued'], 'unknown_before_issue': [],
+        }
+        rows = [event(key, kind, 1000+i) for key, kinds in cases.items()
+                for i, kind in enumerate(['offered', 'page_response', *kinds])]
+        rows.append(event('no_page', 'offered', 1100))
+        data = report.summarize(reversed(rows), 1000, 2000, 20000, 0)
+        self.assertEqual(data['display'], dict.fromkeys(cases, 1))
+        self.assertEqual(sum(data['display'].values()), data['totals']['page_response'])
+        pending = report.summarize(rows, 1000, 2000, 2000, 1000)
+        self.assertEqual(pending['display']['pending'], 2)
+
     def test_fetch_paginates_and_clears_scroll(self):
         calls = []
         responses = [

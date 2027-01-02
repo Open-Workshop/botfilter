@@ -173,6 +173,12 @@ enum Event {
         crawler_engine: String,
         reason: &'static str,
     },
+    DisplayRejected {
+        event: &'static str,
+        node_mode: NodeMode,
+        timestamp_unix_ms: u64,
+        outcome_detail: &'static str,
+    },
     CaptchaTiming {
         event: &'static str,
         node_mode: NodeMode,
@@ -297,6 +303,15 @@ impl ObservationSink {
 
     pub fn record_funnel(&self, event: FunnelEvent) {
         self.record_event(Event::Funnel(event));
+    }
+
+    pub fn record_display_rejection(&self, outcome_detail: &'static str) {
+        self.record_event(Event::DisplayRejected {
+            event: "botfilter.display_rejected",
+            node_mode: self.node_mode,
+            timestamp_unix_ms: now_ms(),
+            outcome_detail,
+        });
     }
 
     pub fn record_generation(&self, elapsed: Duration, success: bool) {

@@ -44,6 +44,7 @@ use crate::{
 };
 
 mod background;
+mod display;
 
 struct MainConf {
     prepared: Option<PreparedRuntime>,
@@ -709,6 +710,9 @@ fn handle(request: &mut http::Request) -> Status {
             && ((runtime.ai_scope(host) && crate::ai::engine(&user_agent).is_some())
                 || (runtime.social_scope(host) && crate::social::engine(&user_agent).is_some()))
         {
+            if route == "/display" {
+                display::rejected(worker, "crawler");
+            }
             return denied(request);
         }
         if runtime.config().node_mode == NodeMode::Validator && !route.is_empty() {
@@ -716,6 +720,9 @@ fn handle(request: &mut http::Request) -> Status {
         }
         let client_hint = header(request, "sec-ch-ua");
         if !route.is_empty() && crate::fingerprint::is_headless(&user_agent, client_hint) {
+            if route == "/display" {
+                display::rejected(worker, "headless");
+            }
             return denied(request);
         }
         match route {
@@ -792,18 +799,12 @@ fn handle(request: &mut http::Request) -> Status {
                     html.as_bytes(),
                 );
             }
-            "/shown" if method == "GET" => {
-                let Some(flow) = header(request, "x-botfilter-ticket").and_then(|token| {
-                    runtime
-                        .verifier()
-                        .ticket_flow(token, &user_agent, now)
-                        .ok()
-                        .flatten()
-                }) else {
-                    return denied(request);
-                };
-                record_funnel(worker, "botfilter.challenge_viewed", &flow, None);
-                return HTTPStatus(204).into();
+            "/display" if method == "POST" => {
+                return begin_json_body(
+                    request,
+                    runtime.config().max_verify_body_bytes,
+                    Some(display::ready),
+                );
             }
             "/challenge" if method == "GET" => {
                 return issue_challenge(request, worker, &user_agent, now);

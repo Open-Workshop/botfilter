@@ -47,7 +47,7 @@ async function check(engine, executablePath) {
       assert.equal(await page.locator('img, button').count(), 0);
       assert.equal(requests.some(path => path.endsWith('.js') || path.endsWith('/favicon.ico')), false);
       assert.ok((await response.body()).length <= 12 * 1024);
-      assert.equal(requests.includes('/__botfilter/shown'), false);
+      assert.equal(requests.includes('/__botfilter/display'), false);
       assert.equal(requests.includes('/__botfilter/verify'), false);
       assert.equal((await context.cookies()).length, 0);
       console.log(engine.name(), browser.version(), path, '403, no challenge or session');

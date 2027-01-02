@@ -94,7 +94,18 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
         match = re.search(rb'data-flow="([A-Za-z0-9_-]+)"', page)
         assert match and b'risk_test' not in page
         flow = match.group(1).decode()
-        assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Flow': flow})[0] == 403
+        def display(event, token, **extra):
+            data = json.dumps(dict(event=event, token=token, **extra)).encode()
+            code, headers, _ = request(base, '/__botfilter/display', data=data,
+                                       headers={'Content-Type':'application/json'})
+            assert 'Set-Cookie' not in headers
+            return code
+        assert request(base, '/__botfilter/display')[0] == 404
+        assert display('viewed', flow) == 403
+        assert display('passed', flow) == 400
+        assert display('pagehide', flow, flow_id='forged') == 400
+        for event in ('load_error', 'pagehide', 'report_error', 'report_denied'):
+            assert display(event, flow) == 204
         def issue(token):
             headers = {'Cookie': cookie, 'X-Botfilter-Flow': token, 'X-Botfilter-Signals': json.dumps(signals)}
             for _ in range(100):
@@ -105,7 +116,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
             assert status == 200
             assert request(base, '/__botfilter/challenge', headers=headers)[0] == 403
             challenge = json.loads(raw)
-            assert request(base, '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']})[0] == 204
+            assert display('pagehide', challenge['ticket']) == 403
+            for event in ('hidden', 'image_error', 'viewed'):
+                assert display(event, challenge['ticket']) == 204
             points = json.loads(subprocess.check_output([str(helper), str(temp / 'secret')], input=challenge['ticket'].encode()))
             assert len(points) == challenge['click_count'] == 4
             solution = json.loads(subprocess.check_output(['node', str(root / 'web/test-solve.mjs')], input=json.dumps(challenge['altcha']).encode()))
@@ -143,6 +156,8 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{temp}/bo
             if sum(e['event'] == 'botfilter.challenge_failed' for e in observed) >= 2 and sum(e['event'] == 'botfilter.challenge_offered' for e in observed) >= 2 and any(e['event'] == 'botfilter.challenge_passed' for e in observed): break
             time.sleep(.05)
         kinds = ('browser_check_offered', 'browser_check_escalated', 'challenge_offered', 'challenge_page_response', 'challenge_viewed', 'challenge_issued', 'challenge_failed', 'challenge_passed')
+        kinds += tuple('challenge_' + event for event in (
+            'hidden', 'image_error', 'load_error', 'pagehide', 'report_error', 'report_denied'))
         passed = next(e for e in observed if e['event'] == 'botfilter.challenge_passed')
         linked = [e for e in observed if e.get('flow_id') == passed['flow_id']]
         for kind in kinds: assert any(e['event'] == 'botfilter.' + kind for e in linked), (kind, linked)

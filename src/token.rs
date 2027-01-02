@@ -27,6 +27,30 @@ pub const BACKGROUND_SECONDS: u64 = 300;
 const MAX_TOKEN_LEN: usize = 16_384;
 const MAX_CAPTCHA_ATTEMPTS: u8 = 3;
 
+/// Internal diagnostics. The HTTP response is identical for every failure.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TicketError {
+    #[error("invalid ticket")]
+    Invalid,
+    #[error("challenge instance mismatch")]
+    Instance,
+    #[error("invalid ticket time")]
+    Time,
+    #[error("user agent mismatch")]
+    UserAgent,
+}
+
+impl TicketError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid_ticket",
+            Self::Instance => "wrong_instance",
+            Self::Time => "ticket_time",
+            Self::UserAgent => "changed_user_agent",
+        }
+    }
+}
+
 /// Only an ordinary selection mistake earns a fresh puzzle.
 #[derive(Debug, thiserror::Error)]
 #[error("incorrect CAPTCHA selection")]
@@ -238,21 +262,27 @@ impl Tokens {
         self.issue_session(user_agent, now)
     }
 
-    fn read_ticket(&self, token: &str, user_agent: &str, now: u64) -> anyhow::Result<Ticket> {
-        ensure!(token.len() <= MAX_TOKEN_LEN, "token too large");
-        let bytes = URL_SAFE_NO_PAD.decode(token)?;
-        ensure!(bytes.len() >= 32 + 24 + 16, "short challenge token");
-        ensure!(
-            bool::from(self.challenge_instance.ct_eq(&bytes[..32])),
-            "challenge instance mismatch"
-        );
+    fn read_ticket(&self, token: &str, user_agent: &str, now: u64) -> Result<Ticket, TicketError> {
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(TicketError::Invalid);
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| TicketError::Invalid)?;
+        if bytes.len() < 32 + 24 + 16 {
+            return Err(TicketError::Invalid);
+        }
+        if !bool::from(self.challenge_instance.ct_eq(&bytes[..32])) {
+            return Err(TicketError::Instance);
+        }
         let aad = [CHALLENGE_AAD, self.challenge_instance.as_slice()].concat();
-        let ticket: Ticket = self.open(&URL_SAFE_NO_PAD.encode(&bytes[32..]), &aad)?;
-        check_time(ticket.issued, now, self.challenge_ttl)?;
-        ensure!(
-            bool::from(ticket.user_agent.ct_eq(&hash_ua(user_agent))),
-            "user agent mismatch"
-        );
+        let ticket: Ticket = self
+            .open(&URL_SAFE_NO_PAD.encode(&bytes[32..]), &aad)
+            .map_err(|_| TicketError::Invalid)?;
+        check_time(ticket.issued, now, self.challenge_ttl).map_err(|_| TicketError::Time)?;
+        if !bool::from(ticket.user_agent.ct_eq(&hash_ua(user_agent))) {
+            return Err(TicketError::UserAgent);
+        }
         Ok(ticket)
     }
 
@@ -261,7 +291,7 @@ impl Tokens {
         token: &str,
         user_agent: &str,
         now: u64,
-    ) -> anyhow::Result<Option<FlowContext>> {
+    ) -> Result<Option<FlowContext>, TicketError> {
         Ok(self.read_ticket(token, user_agent, now)?.flow)
     }
 
@@ -650,7 +680,18 @@ mod tests {
             tokens.ticket_flow(&ticket, "browser", now).unwrap(),
             Some(flow)
         );
-        assert!(tokens.ticket_flow(&ticket, "other", now).is_err());
+        assert_eq!(
+            tokens.ticket_flow(&ticket, "other", now),
+            Err(TicketError::UserAgent)
+        );
+        assert_eq!(
+            tokens.ticket_flow(&ticket, "browser", now + 60),
+            Err(TicketError::Time)
+        );
+        assert_eq!(
+            tokens.ticket_flow("bad", "browser", now),
+            Err(TicketError::Invalid)
+        );
         let solution = altcha::solve_challenge(altcha::SolveChallengeOptions::new(&challenge))
             .unwrap()
             .unwrap();

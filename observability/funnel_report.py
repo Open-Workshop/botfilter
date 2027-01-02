@@ -18,6 +18,25 @@ EVENT_PREFIX = 'botfilter.challenge_'
 BACKGROUND = 'botfilter.background_'
 
 
+def display_outcome(seen, expired):
+    # A flow may be retried, restored from cache or observed out of order.
+    # An eventual display wins over all preliminary diagnostics.
+    for event, result in (
+        ('viewed', 'viewed'), ('passed', 'answer_without_view'), ('failed', 'answer_without_view'),
+        ('report_denied', 'report_denied'), ('report_error', 'report_error'),
+        ('image_error', 'image_error'), ('load_error', 'load_error'),
+        ('pagehide', 'pagehide'), ('hidden', 'hidden'), ('denied', 'denied'),
+    ):
+        if EVENT_PREFIX + event in seen:
+            return result
+    issued = EVENT_PREFIX + 'issued' in seen
+    if not issued and EVENT_PREFIX + 'unavailable' in seen:
+        return 'unavailable'
+    if not expired:
+        return 'pending'
+    return 'unknown_after_issue' if issued else 'unknown_before_issue'
+
+
 def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
     if not (0 <= start_ms < end_ms <= as_of_ms) or grace_ms < 0:
         raise ValueError('invalid cohort, report time or ingestion grace')
@@ -53,6 +72,7 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
                 'inconsistent_flows': 0}
 
     total, groups = empty(), defaultdict(empty)
+    display = defaultdict(int)
     for flow in flows.values():
         offer = flow['offered']
         if offer is None:
@@ -67,6 +87,8 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
         deadline_ms = deadline_event['timestamp_unix_ms'] + deadline_event['challenge_ttl_seconds'] * 1000
         denied = EVENT_PREFIX + 'denied' in seen
         expired = not passed and not denied and as_of_ms >= deadline_ms + grace_ms
+        if page:
+            display[display_outcome(seen, expired)] += 1
         for item in (total, group):
             item['offered'] += 1
             item['page_response'] += int(page)
@@ -95,7 +117,7 @@ def summarize(events, start_ms, end_ms, as_of_ms, grace_ms):
         else:
             deadline = offer['timestamp_unix_ms'] + offer['challenge_ttl_seconds'] * 1000
             checks['expired_without_callback' if as_of_ms >= deadline + grace_ms else 'awaiting_outcome'] += 1
-    return {'totals': total, 'background_checks': checks,
+    return {'totals': total, 'background_checks': checks, 'display': dict(display),
             'groups': [{'reason': reason, 'origin_host': host, 'origin_method': method, **values}
                        for (reason, host, method), values in sorted(groups.items())],
             'flows_without_offer_in_cohort': sum(flow['offered'] is None for flow in flows.values())}

@@ -206,7 +206,9 @@ http {{ access_log off; client_body_buffer_size 16k; botfilter_config "{work}/bo
                 if error.code != 503: raise
                 time.sleep(0.05)
         else: raise RuntimeError("CAPTCHA pool did not fill")
-        with open_url(issuer + '/__botfilter/shown', headers={'X-Botfilter-Ticket': challenge['ticket']}) as response:
+        with open_url(issuer + '/__botfilter/display',
+                      data=json.dumps({'event': 'viewed', 'token': challenge['ticket']}).encode(),
+                      headers={'Content-Type': 'application/json'}) as response:
             assert response.status == 204
         assert challenge["return_to"] == storage + "/mod/2?download=1"
         points = json.loads(subprocess.check_output([str(helper), str(temp / "secret")], input=challenge["ticket"].encode()))
